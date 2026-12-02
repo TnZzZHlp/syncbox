@@ -42,7 +42,7 @@ impl App {
                     "share already has a maintenance configuration"
                 );
                 ensure!(
-                    members.is_empty() != solo,
+                    members.is_empty() == solo,
                     "list every member including this device, or explicitly use --solo"
                 );
                 let roster: BTreeSet<String> = if solo {

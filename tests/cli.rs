@@ -57,6 +57,44 @@ fn init_and_status_keep_state_outside_the_shared_directory() {
 }
 
 #[test]
+fn maintenance_accepts_the_complete_p2p_roster() {
+    let temporary = TempDir::new().unwrap();
+    let data = temporary.path().join("data");
+    let control = temporary.path().join("control");
+    let shared = temporary.path().join("shared");
+    let command = || {
+        let mut command = syncbox();
+        command
+            .env("SYNCBOX_DATA_DIR", &data)
+            .env("SYNCBOX_CONTROL_DIR", &control);
+        command
+    };
+    command()
+        .args(["init", shared.to_str().unwrap()])
+        .assert()
+        .success();
+    let output = command().args(["status", "--json"]).assert().success();
+    let status: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let share = &status["shares"][0];
+    let share_id = share["share_id"].as_str().unwrap();
+    let local = share["endpoint_id"].as_str().unwrap();
+    let other = iroh::SecretKey::generate().public().to_string();
+    command()
+        .args([
+            "maintenance",
+            share_id,
+            "configure",
+            "--member",
+            local,
+            "--member",
+            &other,
+        ])
+        .assert()
+        .success();
+    assert!(control.join(format!("{share_id}.p2p.json")).is_file());
+}
+
+#[test]
 fn remove_unregisters_share_and_preserves_local_files() {
     let temporary = TempDir::new().unwrap();
     let shared_directory = temporary.path().join("shared");
