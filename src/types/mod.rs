@@ -1,8 +1,8 @@
-use std::{cmp::Ordering, fmt, str::FromStr};
+use std::{cmp::Ordering, collections::BTreeSet, fmt, net::SocketAddr, str::FromStr};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use iroh::EndpointId;
+use iroh::{EndpointId, RelayUrl};
 use rand::RngExt as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -266,7 +266,7 @@ impl KnownPeers {
         if self.peers.len() > 256 {
             bail!("known peers list exceeds its maximum size");
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for peer in &self.peers {
             let endpoint_id = parse_endpoint_id(&peer.endpoint_id)
                 .context("known peers contains an invalid endpoint ID")?;
@@ -423,6 +423,69 @@ impl fmt::Display for SyncHealth {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerTransport {
+    Ipv4,
+    Ipv6,
+    Relay,
+    Pending,
+    Other,
+}
+
+impl fmt::Display for PeerTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Ipv4 => "ipv4",
+            Self::Ipv6 => "ipv6",
+            Self::Relay => "relay",
+            Self::Pending => "pending",
+            Self::Other => "other",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConnectionSnapshot {
+    pub endpoint_id: String,
+    pub transport: PeerTransport,
+    pub remote_addr: Option<String>,
+}
+
+impl PeerConnectionSnapshot {
+    fn validate(&self) -> Result<()> {
+        parse_endpoint_id(&self.endpoint_id)
+            .context("invalid runtime peer connection endpoint ID")?;
+        let valid_address = match (self.transport, self.remote_addr.as_deref()) {
+            (PeerTransport::Ipv4 | PeerTransport::Ipv6, Some(addr)) => addr
+                .parse::<SocketAddr>()
+                .is_ok_and(|socket| socket.is_ipv4() == (self.transport == PeerTransport::Ipv4)),
+            (PeerTransport::Relay, Some(addr)) if addr.len() <= 512 => {
+                addr.parse::<RelayUrl>()
+                    .ok()
+                    .and_then(|url| relay_origin(&url))
+                    .as_deref()
+                    == Some(addr)
+            }
+            (PeerTransport::Pending | PeerTransport::Other, None) => true,
+            _ => false,
+        };
+        if !valid_address {
+            bail!("invalid runtime peer connection address for transport");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn relay_origin(url: &RelayUrl) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    (origin.len() <= 512).then_some(origin)
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeStatus {
@@ -433,6 +496,8 @@ pub struct RuntimeStatus {
     pub state: RuntimeState,
     pub health: SyncHealth,
     pub connected_peers: usize,
+    #[serde(default)]
+    pub peer_connections: Vec<PeerConnectionSnapshot>,
     pub pending_downloads: usize,
     pub pending_updates: usize,
     pub last_scan_at_ms: Option<u64>,
@@ -452,6 +517,7 @@ impl RuntimeStatus {
             state: RuntimeState::Stopped,
             health: SyncHealth::Unknown,
             connected_peers: 0,
+            peer_connections: Vec::new(),
             pending_downloads: 0,
             pending_updates: 0,
             last_scan_at_ms: None,
@@ -475,6 +541,20 @@ impl RuntimeStatus {
             .is_some_and(|message| message.len() > 4096)
         {
             bail!("runtime status error message is too long");
+        }
+        if self.peer_connections.len() > 256 {
+            bail!("runtime status has too many peer connections");
+        }
+        if !self.peer_connections.is_empty() && self.peer_connections.len() != self.connected_peers
+        {
+            bail!("runtime status peer connections do not match the connected count");
+        }
+        let mut seen = BTreeSet::new();
+        for peer in &self.peer_connections {
+            peer.validate()?;
+            if !seen.insert(&peer.endpoint_id) {
+                bail!("runtime status contains a duplicate peer connection endpoint ID");
+            }
         }
         Ok(())
     }
@@ -573,3 +653,6 @@ impl Default for ClockState {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests;

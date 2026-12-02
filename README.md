@@ -71,10 +71,22 @@ Useful commands:
 syncbox id
 syncbox status
 syncbox status --json
+syncbox peers [SHARE_ID] [--json]
 syncbox scan SHARE_ID
 syncbox ticket SHARE_ID
 syncbox remove SHARE_ID
 ```
+
+`syncbox peers` lists known peers, currently connected peers, and configured initial peers for all
+registered shares, or for one share selected by its ID or a unique prefix. It reads only local state
+and does not contact peers. The `connected`, `transport`, and `remote_addr` JSON fields reflect the
+latest authenticated inbound or outbound connection observations from `syncbox run`. `remote_addr`
+is the selected path's IP address and port for `ipv4` or `ipv6`, or the relay URL origin for `relay`
+(not the peer's IP). It is `null` for `pending` (no selected path) or `other`. Path changes and
+disconnects are picked up on runtime updates, including the two-second heartbeat. When the runtime
+is stopped or its heartbeat is stale, the connected count is zero and known peers show
+`connected: false` with `null` transport and address. Last-seen timestamps are stored observations,
+not live reachability checks.
 
 `syncbox ticket` reprints an existing share credential. A ShareTicket is a bearer credential: anyone who obtains the complete ticket can join that share. Do not put tickets in logs or public issue reports.
 

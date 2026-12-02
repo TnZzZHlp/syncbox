@@ -42,7 +42,6 @@ use crate::{
         auth::*, client::*, incoming::*, io::IO_IDLE_TIMEOUT, io::ProgressIo, lifecycle::*,
         registry::*, scheduling::*, state::*, transfer::*, transport::ConnectionPool, wire::*,
     },
-    runtime::RuntimeStatusCache,
     types::{
         ClockState, FORMAT_VERSION, HlcTimestamp, KnownPeers, PROTOCOL_VERSION, RuntimeStatus,
         ShareConfig, ShareId, ShareSecret,
@@ -107,7 +106,7 @@ fn active_share(root: &Path, manifest: Manifest, endpoint: EndpointId) -> Arc<Ac
         config: Arc::new(RwLock::new(config)),
         receive_lock: Arc::new(Mutex::new(())),
         operation_lock: Arc::new(Mutex::new(())),
-        runtime_status: Arc::new(std::sync::Mutex::new(RuntimeStatusCache::default())),
+        runtime: Arc::new(std::sync::Mutex::new(ShareRuntime::default())),
         manifest_generation: Arc::new(AtomicU64::new(0)),
         network_generation: Arc::new(AtomicU64::new(0)),
         manifest_cache: Arc::new(std::sync::Mutex::new(None)),

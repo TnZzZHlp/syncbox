@@ -3,7 +3,10 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
-use crate::{manifest::Manifest, types::RuntimeState};
+use crate::{
+    manifest::Manifest,
+    types::{RuntimeState, RuntimeStatus},
+};
 
 pub use super::directory::process_alive;
 
@@ -51,6 +54,20 @@ pub struct RuntimeAssessment {
     pub(crate) runtime: RuntimeState,
     pub(crate) heartbeat_stale: bool,
     pub(crate) last_recorded_state: Option<RuntimeState>,
+}
+
+impl RuntimeAssessment {
+    pub(super) fn connected_peers(&self, status: Option<&RuntimeStatus>) -> usize {
+        self.active_status(status)
+            .map_or(0, |status| status.connected_peers)
+    }
+
+    pub(super) fn active_status<'a>(
+        &self,
+        status: Option<&'a RuntimeStatus>,
+    ) -> Option<&'a RuntimeStatus> {
+        status.filter(|_| self.runtime != RuntimeState::Stopped)
+    }
 }
 
 pub fn format_timestamp(value: Option<u64>) -> Option<String> {

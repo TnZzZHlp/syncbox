@@ -13,7 +13,6 @@ use tracing::{info, warn};
 
 use crate::{
     identity::DeviceIdentity,
-    runtime::RuntimeStatusCache,
     storage::DataPaths,
     types::{RuntimeState, ShareId, SyncHealth},
 };
@@ -21,7 +20,7 @@ use crate::{
 use super::{
     peer_sessions::sync_known_peers,
     scheduling::initial_sync_status,
-    state::{ActiveShare, set_runtime_state, set_stopped},
+    state::{ActiveShare, ShareRuntime, set_runtime_state, set_stopped},
     transport::{ConnectionPool, bind_endpoint},
 };
 
@@ -157,7 +156,7 @@ pub fn load_registry(
                 config: Arc::new(RwLock::new(config)),
                 receive_lock: Arc::new(Mutex::new(())),
                 operation_lock: Arc::new(Mutex::new(())),
-                runtime_status: Arc::new(std::sync::Mutex::new(RuntimeStatusCache::default())),
+                runtime: Arc::new(std::sync::Mutex::new(ShareRuntime::default())),
                 manifest_generation: Arc::new(AtomicU64::new(0)),
                 network_generation: Arc::new(AtomicU64::new(0)),
                 manifest_cache: Arc::new(std::sync::Mutex::new(None)),

@@ -188,7 +188,6 @@ pub(super) async fn refresh_peer_status(
     update_runtime(share, |status, now_ms| {
         status.state = state;
         status.health = health;
-        status.connected_peers = outcome.connected_peers;
         status.pending_downloads = outcome.pending_downloads;
         status.pending_updates = outcome.pending_updates;
         if synchronized {

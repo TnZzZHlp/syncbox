@@ -29,7 +29,7 @@ impl RuntimeStatusCache {
                 .unwrap_or_else(|| RuntimeStatus::stopped(now_ms)),
         };
         let mut status = previous.clone();
-        if status.process_id == 0 {
+        if status.process_id != std::process::id() {
             status.process_id = std::process::id();
             status.started_at_ms = now_ms;
         }

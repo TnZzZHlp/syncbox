@@ -55,6 +55,75 @@ async fn local_discovery_synchronizes_without_external_lookup() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn authenticated_connections_report_direct_paths_on_both_shares_until_disconnect() {
+    use crate::types::{PeerConnectionSnapshot, PeerTransport};
+    use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets};
+
+    let lookup = MemoryLookup::new();
+    let client = Endpoint::builder(presets::Minimal)
+        .address_lookup(lookup.clone())
+        .bind()
+        .await
+        .unwrap();
+    let server = Endpoint::builder(presets::Minimal)
+        .alpns(vec![SYNCBOX_ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    lookup.add_endpoint_info(server.addr());
+    let temporary = TempDir::new().unwrap();
+    let share_id = ShareId([70; 32]);
+    let shares = [(&client, "client"), (&server, "server")].map(|(endpoint, name)| {
+        let root = temporary.path().join(name).join("shared");
+        fs::create_dir_all(&root).unwrap();
+        let share = active_share(&root, Manifest::empty(share_id, 0), endpoint.id());
+        set_runtime_state(&share, RuntimeState::Running, SyncHealth::Pending, None).unwrap();
+        share
+    });
+    let [local, remote] = &shares;
+    let registry = ShareRegistry {
+        shares: Arc::new(HashMap::from([(share_id, Arc::clone(remote))])),
+    };
+    let handler = spawn_accept_loop(server.clone(), registry);
+
+    timeout(
+        Duration::from_secs(10),
+        sync_with_peer(&client, local, server.id()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for (share, peer) in [(local, server.id()), (remote, client.id())] {
+        let status = share.paths.load_runtime_status(share_id).unwrap().unwrap();
+        assert_eq!(status.connected_peers, 1);
+        let [connection] = status.peer_connections.as_slice() else {
+            panic!("expected one peer connection snapshot");
+        };
+        assert_eq!(connection.endpoint_id, peer.to_string());
+        let remote_addr: std::net::SocketAddr =
+            connection.remote_addr.as_deref().unwrap().parse().unwrap();
+        assert_eq!(
+            connection.transport,
+            if remote_addr.is_ipv4() {
+                PeerTransport::Ipv4
+            } else {
+                PeerTransport::Ipv6
+            }
+        );
+    }
+
+    client.close().await;
+    server.close().await;
+    handler.await.unwrap();
+    for share in &shares {
+        refresh_heartbeat(share).unwrap();
+        let status = share.paths.load_runtime_status(share_id).unwrap().unwrap();
+        assert_eq!(status.connected_peers, 0);
+        assert_eq!(status.peer_connections, [] as [PeerConnectionSnapshot; 0]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_receiver_waits_for_stream_capacity_instead_of_resetting_the_stream() {
     use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets};
@@ -93,7 +162,7 @@ async fn busy_receiver_waits_for_stream_capacity_instead_of_resetting_the_stream
             .unwrap();
     });
     timeout(Duration::from_secs(3), async {
-        let (send, recv, lease) = share
+        let (send, recv, lease, _connection) = share
             .connections
             .open_stream(&client, server.id())
             .await
@@ -171,7 +240,7 @@ async fn synchronization_reuses_one_connection_across_shares_and_rounds() {
         .unwrap();
     });
     timeout(Duration::from_secs(10), async {
-        let (send, recv, stalled_lease) =
+        let (send, recv, stalled_lease, _connection) =
             connections.open_stream(&client, server.id()).await.unwrap();
         let mut stalled_send = ProgressIo::new(send, IO_IDLE_TIMEOUT);
         let mut stalled_recv = ProgressIo::new(recv, IO_IDLE_TIMEOUT);

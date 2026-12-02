@@ -17,7 +17,10 @@ use super::{
     io::{IO_IDLE_TIMEOUT, ProgressIo},
     run_blocking,
     scheduling::PeerSyncOutcome,
-    state::{ActiveShare, known_peer_strings, merge_remote_peers, scan_and_save, update_runtime},
+    state::{
+        ActiveShare, known_peer_strings, merge_remote_peers, record_peer_connection, scan_and_save,
+        update_runtime,
+    },
     transfer::{
         apply_validated_remote_staged_transfer, make_transfer_request, receive_download_chunks,
         send_upload_chunks,
@@ -39,7 +42,7 @@ pub async fn sync_with_peer(
         peer_endpoint_id = %expected_peer,
         "connecting to peer"
     );
-    let (send, recv, _lease) = share
+    let (send, recv, _lease, connection) = share
         .connections
         .open_stream(endpoint, expected_peer)
         .await?;
@@ -50,11 +53,6 @@ pub async fn sync_with_peer(
         peer_endpoint_id = %expected_peer,
         "connected to peer"
     );
-    update_runtime(share, |status, now_ms| {
-        status.connected_peers = 1;
-        status.last_connection_at_ms = Some(now_ms);
-    })?;
-
     let nonce: [u8; 32] = rand::rng().random();
     let client_hello = make_client_hello(&config, &share.local_endpoint_id, &expected_peer, nonce);
     let server_hello = timeout(HANDSHAKE_TIMEOUT, async {
@@ -72,6 +70,7 @@ pub async fn sync_with_peer(
         &expected_peer,
         nonce,
     )?;
+    record_peer_connection(share, &connection)?;
     info!(
         share_id = %share.share_id,
         peer_endpoint_id = %expected_peer,

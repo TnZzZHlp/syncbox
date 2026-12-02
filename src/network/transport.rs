@@ -101,7 +101,7 @@ impl ConnectionPool {
         &self,
         endpoint: &Endpoint,
         peer: EndpointId,
-    ) -> Result<(SendStream, RecvStream, StreamLease)> {
+    ) -> Result<(SendStream, RecvStream, StreamLease, Connection)> {
         for attempt in 0..2 {
             let (connection, slot) = self.connect(endpoint, peer).await?;
             let lease = tokio::select! {
@@ -115,7 +115,7 @@ impl ConnectionPool {
                 .context("timed out opening sync stream")
                 .and_then(|result| result.context("unable to open sync stream"));
             match result {
-                Ok((send, recv)) => return Ok((send, recv, lease)),
+                Ok((send, recv)) => return Ok((send, recv, lease, connection)),
                 Err(error) => {
                     if attempt == 1 || connection.close_reason().is_none() {
                         return Err(error);
@@ -192,7 +192,7 @@ mod tests {
                 .0
                 .closed()
                 .await;
-            let (mut send, mut recv, _lease) =
+            let (mut send, mut recv, _lease, _connection) =
                 pool.open_stream(&client, server.id()).await.unwrap();
             send.write_all(b"reconnected").await.unwrap();
             send.finish().unwrap();

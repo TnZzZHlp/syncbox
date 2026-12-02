@@ -12,5 +12,6 @@ use super::*;
 
 mod initial_sync;
 mod isolation;
+mod peers;
 mod share_state;
 mod status;

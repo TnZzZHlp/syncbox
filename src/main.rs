@@ -43,6 +43,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show peer information from local state without connecting to the network.
+    Peers {
+        share_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Print this device's global Iroh Endpoint ID.
     Id,
     /// Scan one registered shared directory and update its local manifest.
@@ -135,6 +141,14 @@ fn run() -> Result<()> {
         }
         Command::Status { share_id, json } => {
             let report = app.status(share_id.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print!("{}", report.human_text());
+            }
+        }
+        Command::Peers { share_id, json } => {
+            let report = app.peers(share_id.as_deref())?;
             if json {
                 println!("{}", serde_json::to_string(&report)?);
             } else {

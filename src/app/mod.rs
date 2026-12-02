@@ -26,8 +26,10 @@ use crate::{
 };
 
 mod directory;
+mod peers;
 mod status;
 
+pub use peers::{PeerDetails, PeersReport, SharePeers};
 pub use status::{STATUS_HEARTBEAT_STALE_MS, ShareStatus, StatusReport};
 
 use directory::{
@@ -394,17 +396,24 @@ impl App {
         }
     }
 
-    pub fn status(&self, selector: Option<&str>) -> Result<StatusReport> {
-        let share_ids = match selector {
-            Some(selector) => vec![self.resolve_share_selector(selector)?],
-            None => self.paths.list_share_ids()?,
-        };
-        let existing_identity = identity::load_existing(&self.paths)?;
-        if !share_ids.is_empty() && existing_identity.is_none() {
-            bail!("registered shares exist but the global device identity is missing");
+    fn inspection_share_ids(&self, selector: Option<&str>) -> Result<Vec<ShareId>> {
+        match selector {
+            Some(selector) => Ok(vec![self.resolve_share_selector(selector)?]),
+            None => self.paths.list_share_ids(),
         }
-        let endpoint_id =
-            existing_identity.map(|identity| endpoint_id_string(&identity.endpoint_id()));
+    }
+
+    fn inspection_endpoint_id(&self, share_ids: &[ShareId]) -> Result<String> {
+        match identity::load_existing(&self.paths)? {
+            Some(identity) => Ok(endpoint_id_string(&identity.endpoint_id())),
+            None if share_ids.is_empty() => Ok(String::new()),
+            None => bail!("registered shares exist but the global device identity is missing"),
+        }
+    }
+
+    pub fn status(&self, selector: Option<&str>) -> Result<StatusReport> {
+        let share_ids = self.inspection_share_ids(selector)?;
+        let endpoint_id = self.inspection_endpoint_id(&share_ids)?;
         let now_ms = current_time_ms();
         let mut shares = Vec::with_capacity(share_ids.len());
         let mut details = Vec::with_capacity(share_ids.len());
@@ -414,6 +423,7 @@ impl App {
             let peers = self.paths.load_known_peers(share_id)?;
             let status = self.paths.load_runtime_status(share_id)?;
             let assessment = self.assess_runtime(share_id, status.as_ref(), now_ms)?;
+            let connected_peers = assessment.connected_peers(status.as_ref());
             let stored = status.unwrap_or_else(|| RuntimeStatus::stopped(now_ms));
             let last_scan_at_ms = stored.last_scan_at_ms.or(Some(manifest.scanned_at_ms));
             let unsupported_items = unsupported_symlink_count(&manifest);
@@ -436,17 +446,13 @@ impl App {
                 share_id: share_id.to_string(),
                 name: config.name.clone(),
                 local_directory: config.local_directory,
-                endpoint_id: endpoint_id.clone().unwrap_or_default(),
+                endpoint_id: endpoint_id.clone(),
                 runtime: runtime.as_str().to_owned(),
                 health: health.as_str().to_owned(),
                 files: manifest.entries.len(),
                 tombstones: manifest.tombstones.len(),
                 known_peers: peers.peers.len(),
-                connected_peers: if assessment.runtime == RuntimeState::Stopped {
-                    0
-                } else {
-                    stored.connected_peers
-                },
+                connected_peers,
                 pending_downloads: stored.pending_downloads,
                 pending_updates: stored.pending_updates,
                 unsupported_items,

@@ -1,7 +1,9 @@
 use std::fs;
 
 use assert_cmd::Command;
-use serde_json::Value;
+use predicates::str::contains;
+use serde_json::{Value, json};
+use syncbox::types::{FORMAT_VERSION, ShareId};
 use tempfile::TempDir;
 
 fn syncbox() -> Command {
@@ -121,4 +123,246 @@ fn status_on_an_empty_data_directory_is_machine_readable() {
     let value: Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(value, serde_json::json!({ "shares": [] }));
     assert!(!data_directory.exists());
+}
+
+#[test]
+fn peers_on_empty_state_does_not_create_data() {
+    let temporary = TempDir::new().unwrap();
+    let data = temporary.path().join("data");
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .arg("peers")
+        .assert()
+        .success()
+        .stdout("No shared directories registered\n");
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .args(["peers", "--json"])
+        .assert()
+        .success()
+        .stdout("{\"shares\":[]}\n");
+    assert!(!data.exists());
+}
+
+#[test]
+fn peers_human_output_lists_configured_initial_peers() {
+    let temporary = TempDir::new().unwrap();
+    let data = temporary.path().join("data");
+    let shared = temporary.path().join("workspace");
+    fs::create_dir(&shared).unwrap();
+    let init = syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .args(["init", shared.to_str().unwrap()])
+        .assert()
+        .success();
+    let endpoint_id = std::str::from_utf8(&init.get_output().stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("Endpoint ID: "))
+        .unwrap();
+
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .arg("peers")
+        .assert()
+        .success()
+        .stdout(contains("Share: workspace\n"))
+        .stdout(contains(
+            "Runtime: stopped\nConnected peers: 0\nKnown peers: 0\n",
+        ))
+        .stdout(contains(format!("Initial peers:\n  {endpoint_id}\n")));
+}
+
+#[test]
+fn peers_json_filters_shares_by_id_prefix() {
+    let temporary = TempDir::new().unwrap();
+    let data = temporary.path().join("data");
+    for name in ["first", "second"] {
+        let shared = temporary.path().join(name);
+        fs::create_dir(&shared).unwrap();
+        syncbox()
+            .env("SYNCBOX_DATA_DIR", &data)
+            .args(["init", shared.to_str().unwrap()])
+            .assert()
+            .success();
+    }
+    let status = syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .args(["status", "--json"])
+        .assert()
+        .success();
+    let status: Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    let share = &status["shares"][0];
+    let share_id = share["share_id"].as_str().unwrap();
+    let endpoint_id = iroh::SecretKey::generate().public().to_string();
+    fs::write(
+        data.join("shares").join(share_id).join("known_peers.json"),
+        json!({ "format_version": FORMAT_VERSION, "peers": [{
+            "endpoint_id": endpoint_id,
+            "added_at_ms": 0,
+            "last_seen_at_ms": null,
+        }] })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .args(["peers", "--json"])
+        .assert()
+        .success();
+    let all: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(all["shares"].as_array().unwrap().len(), 2);
+
+    let other = status["shares"][1]["share_id"].as_str().unwrap();
+    let prefix_len = share_id
+        .bytes()
+        .zip(other.bytes())
+        .take_while(|(a, b)| a == b)
+        .count()
+        + 1;
+    let output = syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .args(["peers", &share_id[..prefix_len], "--json"])
+        .assert()
+        .success();
+    let selected: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let expected = json!({
+        "shares": [{
+            "share_id": share_id,
+            "name": share["name"],
+            "local_directory": share["local_directory"],
+            "endpoint_id": share["endpoint_id"],
+            "runtime": "stopped",
+            "connected_peers": 0,
+            "known_peers": 1,
+            "initial_peers": [share["endpoint_id"]],
+            "peers": [{
+                "endpoint_id": endpoint_id,
+                "initial": false,
+                "added_at": "1970-01-01T00:00:00.000Z",
+                "last_seen": null,
+                "connected": false,
+                "transport": null,
+                "remote_addr": null,
+            }],
+        }]
+    });
+    assert_eq!(selected, expected);
+}
+
+#[test]
+fn peers_displays_active_connection_in_text_and_json() {
+    use syncbox::{
+        manifest::current_time_ms,
+        types::{PeerConnectionSnapshot, PeerTransport, RuntimeState, RuntimeStatus},
+    };
+
+    let temporary = TempDir::new().unwrap();
+    let data = temporary.path().join("data");
+    let shared = temporary.path().join("workspace");
+    fs::create_dir(&shared).unwrap();
+    let init = syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .args(["init", shared.to_str().unwrap()])
+        .assert()
+        .success();
+    let share_id = std::str::from_utf8(&init.get_output().stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("Share ID: "))
+        .unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(data.join("locks").join(format!("{share_id}.lock")))
+        .unwrap();
+    fs4::FileExt::lock(&lock).unwrap();
+    let endpoint_id = iroh::SecretKey::generate().public().to_string();
+    let mut status = RuntimeStatus::stopped(current_time_ms());
+    status.process_id = std::process::id();
+    status.state = RuntimeState::Running;
+    status.connected_peers = 1;
+    status.peer_connections.push(PeerConnectionSnapshot {
+        endpoint_id: endpoint_id.clone(),
+        transport: PeerTransport::Ipv6,
+        remote_addr: Some("[2001:db8::1]:443".to_owned()),
+    });
+    fs::write(
+        data.join("shares")
+            .join(share_id)
+            .join("runtime-status.json"),
+        serde_json::to_vec(&status).unwrap(),
+    )
+    .unwrap();
+
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .arg("peers")
+        .assert()
+        .success()
+        .stdout(contains(format!(
+            "Peer: {endpoint_id}\n  Connection: connected via ipv6 ([2001:db8::1]:443)\n"
+        )));
+
+    let output = syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .args(["peers", "--json"])
+        .assert()
+        .success();
+    let report: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    drop(lock);
+    let share = &report["shares"][0];
+    assert_eq!(share["connected_peers"], 1);
+    assert_eq!(share["known_peers"], 0);
+    assert_eq!(
+        share["peers"],
+        json!([{
+            "endpoint_id": endpoint_id,
+            "initial": false,
+            "added_at": null,
+            "last_seen": null,
+            "connected": true,
+            "transport": "ipv6",
+            "remote_addr": "[2001:db8::1]:443",
+        }])
+    );
+}
+
+#[test]
+fn peers_rejects_unregistered_share() {
+    let temporary = TempDir::new().unwrap();
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", temporary.path())
+        .args(["peers", &ShareId([0; 32]).to_string(), "--json"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("does not match a registered share"));
+}
+
+#[test]
+fn peers_does_not_recreate_missing_device_identity() {
+    let temporary = TempDir::new().unwrap();
+    let data = temporary.path().join("data");
+    let shared = temporary.path().join("workspace");
+    fs::create_dir(&shared).unwrap();
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .args(["init", shared.to_str().unwrap()])
+        .assert()
+        .success();
+    let key = data.join("identity/device.key");
+    fs::remove_file(&key).unwrap();
+
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .arg("peers")
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains(
+            "registered shares exist but the global device identity is missing",
+        ));
+    assert!(!key.exists());
 }

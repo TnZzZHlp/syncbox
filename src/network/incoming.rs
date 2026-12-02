@@ -7,10 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use iroh::{
-    EndpointId,
-    endpoint::{Connection, RecvStream as RawRecvStream, SendStream as RawSendStream},
-};
+use iroh::endpoint::{Connection, RecvStream as RawRecvStream, SendStream as RawSendStream};
 use rand::RngExt as _;
 use tokio::{io::AsyncWriteExt as _, sync::Semaphore, time::timeout};
 use tracing::{info, warn};
@@ -25,8 +22,8 @@ use super::{
     registry::ShareRegistry,
     run_blocking,
     state::{
-        WINDOWS_SYMLINK_ERROR, known_peer_strings, merge_remote_peers, unsupported_symlink_count,
-        update_runtime,
+        WINDOWS_SYMLINK_ERROR, known_peer_strings, merge_remote_peers, record_peer_connection,
+        unsupported_symlink_count, update_runtime,
     },
     transfer::{
         apply_validated_remote_staged_transfer, build_transfer_files, make_transfer_ready,
@@ -80,7 +77,7 @@ pub async fn handle_incoming(
                         let connection = connection.clone();
                         streams.spawn(async move {
                             let _permit = permit;
-                            if let Err(error) = handle_sync_stream(peer, send, recv, registry, &authenticated).await {
+                            if let Err(error) = handle_sync_stream(&connection, send, recv, registry, &authenticated).await {
                                 warn!(peer_endpoint_id = %peer, error = %format_args!("{error:#}"), "incoming synchronization failed");
                                 if !authenticated.load(Ordering::Acquire) {
                                     connection.close(0_u8.into(), b"sync authentication failed");
@@ -102,13 +99,14 @@ pub async fn handle_incoming(
     Ok(())
 }
 
-pub async fn handle_sync_stream(
-    peer_endpoint_id: EndpointId,
+async fn handle_sync_stream(
+    connection: &Connection,
     send: RawSendStream,
     recv: RawRecvStream,
     registry: ShareRegistry,
     authenticated: &AtomicBool,
 ) -> Result<()> {
+    let peer_endpoint_id = connection.remote_id();
     let mut send = ProgressIo::new(send, IO_IDLE_TIMEOUT);
     let mut recv = ProgressIo::new(recv, IO_IDLE_TIMEOUT);
     let client_hello = timeout(HANDSHAKE_TIMEOUT, read_client_hello(&mut recv))
@@ -125,6 +123,7 @@ pub async fn handle_sync_stream(
         &share.local_endpoint_id,
     )?;
     authenticated.store(true, Ordering::Release);
+    record_peer_connection(&share, connection)?;
     info!(
         share_id = %share.share_id,
         peer_endpoint_id = %peer_endpoint_id,
