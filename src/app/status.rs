@@ -32,6 +32,10 @@ pub struct ShareStatus {
     pub health: String,
     pub files: usize,
     pub tombstones: usize,
+    pub manifest_entries: usize,
+    pub manifest_entry_limit: usize,
+    pub manifest_bytes: u64,
+    pub manifest_byte_limit: u64,
     pub known_peers: usize,
     pub connected_peers: usize,
     pub pending_downloads: usize,
@@ -92,6 +96,14 @@ pub fn format_human_share_status(details: &StatusDetails) -> String {
         format!("Endpoint ID: {}", status.endpoint_id),
         format!("Files: {}", status.files),
         format!("Tombstones: {}", status.tombstones),
+        format!(
+            "Manifest entries: {}/{}",
+            status.manifest_entries, status.manifest_entry_limit
+        ),
+        format!(
+            "Manifest bytes: {}/{}",
+            status.manifest_bytes, status.manifest_byte_limit
+        ),
         String::new(),
         format!("Known peers: {}", status.known_peers),
         format!("Connected peers: {}", status.connected_peers),

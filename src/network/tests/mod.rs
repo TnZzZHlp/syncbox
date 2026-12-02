@@ -52,6 +52,8 @@ mod auth;
 mod connection_cache;
 mod lifecycle;
 mod local;
+#[cfg(unix)]
+mod maintenance;
 mod peer_sessions;
 mod scheduling;
 mod state;
@@ -72,6 +74,7 @@ fn config() -> (ShareConfig, EndpointId, EndpointId) {
             created_at_ms: 0,
             initial_peers: vec![server.to_string()],
             initial_sync_complete: true,
+            managed: false,
         },
         client,
         server,
@@ -90,6 +93,7 @@ fn active_share(root: &Path, manifest: Manifest, endpoint: EndpointId) -> Arc<Ac
         created_at_ms: 0,
         initial_peers: Vec::new(),
         initial_sync_complete: true,
+        managed: false,
     };
     paths
         .create_share_state(
@@ -106,6 +110,9 @@ fn active_share(root: &Path, manifest: Manifest, endpoint: EndpointId) -> Arc<Ac
         config: Arc::new(RwLock::new(config)),
         receive_lock: Arc::new(Mutex::new(())),
         operation_lock: Arc::new(Mutex::new(())),
+        managed: false,
+        managed_owner: false,
+        management_gate: Arc::new(Mutex::new(())),
         runtime: Arc::new(std::sync::Mutex::new(ShareRuntime::default())),
         manifest_generation: Arc::new(AtomicU64::new(0)),
         network_generation: Arc::new(AtomicU64::new(0)),

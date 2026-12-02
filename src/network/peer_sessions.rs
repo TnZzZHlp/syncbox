@@ -16,6 +16,7 @@ use crate::types::{RuntimeState, SyncHealth};
 
 use super::{
     client::sync_with_peer,
+    maintenance::outbound_members,
     scheduling::{MAX_CONCURRENT_PEERS, SyncOutcome, select_due_peers, summarize_peer_outcomes},
     state::{ActiveShare, WINDOWS_SYMLINK_ERROR, unsupported_symlink_count, update_runtime},
 };
@@ -147,7 +148,11 @@ async fn due_peers(
     share: &Arc<ActiveShare>,
     active: &HashSet<EndpointId>,
 ) -> Result<Vec<EndpointId>> {
-    let mut peers = share.paths.load_known_peer_ids(share.share_id)?;
+    let mut peers = if share.managed {
+        outbound_members(share)?
+    } else {
+        share.paths.load_known_peer_ids(share.share_id)?
+    };
     peers.retain(|peer| *peer != share.local_endpoint_id);
     let generation = share.manifest_generation.load(Ordering::Relaxed);
     let mut schedules = share.peer_schedule.lock().await;
@@ -171,6 +176,15 @@ pub(super) async fn refresh_peer_status(
         schedule.last_outcome.is_some() && schedule.last_attempted_generation == generation
     });
     let failed = schedules.values().any(|schedule| schedule.failures > 0);
+    if share.managed_owner {
+        update_runtime(share, |status, _| {
+            if status.state == RuntimeState::Starting {
+                status.state = RuntimeState::WaitingForPeers;
+                status.health = SyncHealth::Offline;
+            }
+        })?;
+        return Ok(outcome);
+    }
     let (state, health) = if outcome.unsupported_items > 0 && outcome.connected {
         (RuntimeState::Degraded, SyncHealth::Error)
     } else if outcome.connected

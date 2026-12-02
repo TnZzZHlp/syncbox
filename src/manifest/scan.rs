@@ -216,6 +216,7 @@ pub fn scan_manifest_cached_after_validation<'a>(
         directories,
         symlinks,
         tombstones,
+        management_epoch: previous.management_epoch,
     };
     manifest.validate(previous.share_id)?;
     Ok(ScanResult {

@@ -2,6 +2,7 @@ pub mod app;
 mod chunk;
 mod frame;
 pub mod identity;
+mod maintenance;
 pub mod manifest;
 pub mod network;
 mod runtime;

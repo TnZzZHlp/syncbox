@@ -35,6 +35,7 @@ fn cached_manifest_tracks_local_scans_and_remote_merges() {
         )]),
         directories: BTreeMap::new(),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     apply_remote_transfer(

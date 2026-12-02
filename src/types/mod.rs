@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 const MIN_BINARY_SEARCH_PEERS: usize = 64;
 
 pub const FORMAT_VERSION: u16 = 1;
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 /// `ShareTickets` only carry credentials and peer addresses. Their version remains stable across
 /// wire-protocol upgrades so an existing ticket can still be used after both peers upgrade.
 pub const TICKET_PROTOCOL_VERSION: u16 = 1;
@@ -196,6 +196,8 @@ pub struct ShareConfig {
     pub initial_peers: Vec<String>,
     #[serde(default)]
     pub initial_sync_complete: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
 }
 
 impl ShareConfig {
@@ -504,6 +506,8 @@ pub struct RuntimeStatus {
     pub last_remote_update_at_ms: Option<u64>,
     pub last_sync_at_ms: Option<u64>,
     pub last_connection_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -524,6 +528,7 @@ impl RuntimeStatus {
             last_remote_update_at_ms: None,
             last_sync_at_ms: None,
             last_connection_at_ms: None,
+            scan_error: None,
             last_error: None,
         }
     }

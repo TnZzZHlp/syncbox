@@ -34,6 +34,8 @@ pub struct Manifest {
     #[serde(default)]
     pub symlinks: BTreeMap<String, SymlinkEntry>,
     pub tombstones: BTreeMap<String, Tombstone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_epoch: Option<(ShareId, u64)>,
 }
 
 impl Manifest {
@@ -46,6 +48,7 @@ impl Manifest {
             directories: BTreeMap::new(),
             symlinks: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            management_epoch: None,
         }
     }
 
@@ -64,15 +67,14 @@ impl Manifest {
         if self.share_id != expected_share_id {
             bail!("manifest share ID does not match its directory");
         }
-        let total = self
-            .entries
-            .len()
-            .checked_add(self.directories.len())
-            .and_then(|total| total.checked_add(self.symlinks.len()))
-            .and_then(|total| total.checked_add(self.tombstones.len()))
-            .ok_or_else(|| anyhow!("manifest entry count overflow"))?;
+        if self.management_epoch.is_some_and(|(_, epoch)| epoch == 0) {
+            bail!("manifest has an invalid management epoch");
+        }
+        let total = self.entry_count();
         if total > MAX_MANIFEST_ENTRIES {
-            bail!("manifest exceeds the maximum supported entry count");
+            bail!(
+                "manifest exceeds the maximum supported entry count ({total} > {MAX_MANIFEST_ENTRIES})"
+            );
         }
         for (path, entry) in &self.entries {
             validate_manifest_path(path)?;
@@ -107,6 +109,14 @@ impl Manifest {
         }
         validate_manifest_hierarchy(self)?;
         Ok(())
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries
+            .len()
+            .saturating_add(self.directories.len())
+            .saturating_add(self.symlinks.len())
+            .saturating_add(self.tombstones.len())
     }
 
     pub fn record(&self, path: &str) -> Option<ManifestRecordRef<'_>> {

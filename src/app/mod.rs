@@ -15,9 +15,13 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     identity,
-    manifest::{Manifest, current_time_ms, scan_manifest, scan_manifest_cached_after_validation},
+    maintenance::Management,
+    manifest::{
+        MAX_MANIFEST_ENTRIES, Manifest, current_time_ms, scan_manifest,
+        scan_manifest_cached_after_validation,
+    },
     network,
-    storage::DataPaths,
+    storage::{DataPaths, MANIFEST_MAX_BYTES},
     ticket::ShareTicket,
     types::{
         ClockState, FORMAT_VERSION, KnownPeers, PeerRecord, RuntimeState, RuntimeStatus,
@@ -26,9 +30,11 @@ use crate::{
 };
 
 mod directory;
+mod maintenance;
 mod peers;
 mod status;
 
+pub use maintenance::MaintenanceCommand;
 pub use peers::{PeerDetails, PeersReport, SharePeers};
 pub use status::{STATUS_HEARTBEAT_STALE_MS, ShareStatus, StatusReport};
 
@@ -104,6 +110,7 @@ impl App {
             created_at_ms: now_ms,
             initial_peers: vec![endpoint_id_string(&endpoint_id)],
             initial_sync_complete: true,
+            managed: false,
         };
         let peers = KnownPeers::empty();
         let mut runtime = RuntimeStatus::stopped(now_ms);
@@ -141,6 +148,15 @@ impl App {
         ticket_text: &str,
         requested_directory: &Path,
     ) -> Result<JoinResult> {
+        self.register_join_mode(ticket_text, requested_directory, None)
+    }
+
+    fn register_join_mode(
+        &self,
+        ticket_text: &str,
+        requested_directory: &Path,
+        managed: Option<(EndpointId, ShareId, ShareId)>,
+    ) -> Result<JoinResult> {
         // Parse before creating a directory or any local application state.
         let ticket = ShareTicket::parse(ticket_text)?;
         let local_directory = normalize_local_directory(requested_directory)?;
@@ -164,6 +180,23 @@ impl App {
         let endpoint_id = identity.endpoint_id();
         let now_ms = current_time_ms();
         let name = determine_share_name(&local_directory, None)?;
+        let management = if let Some((owner, group, admission)) = managed {
+            if owner == endpoint_id
+                || fs::read_dir(&local_directory)?
+                    .next()
+                    .transpose()?
+                    .is_some()
+            {
+                bail!(
+                    "a new managed member needs another device as its owner and an empty directory"
+                );
+            }
+            let mut management = Management::replica(ticket.share_id, owner, group, false);
+            management.admission = Some(admission);
+            Some(management)
+        } else {
+            None
+        };
         let mut initial_peer_strings: Vec<String> = ticket
             .initial_peers
             .iter()
@@ -194,6 +227,7 @@ impl App {
             // The manifest remains empty until a remote manifest has been fetched. This stops old
             // files that happened to be in a join target from being published prematurely.
             initial_sync_complete: false,
+            managed: management.is_some(),
         };
         let manifest = Manifest::empty(ticket.share_id, now_ms);
         let mut runtime = RuntimeStatus::stopped(now_ms);
@@ -203,6 +237,9 @@ impl App {
         self.paths
             .create_share_state(&config, &manifest, &ClockState::new(), &peers, &runtime)?;
 
+        if let Some(management) = management {
+            self.paths.save_management(&management)?;
+        }
         Ok(JoinResult {
             name,
             share_id: ticket.share_id,
@@ -214,7 +251,31 @@ impl App {
     }
 
     pub async fn join(&self, ticket_text: &str, requested_directory: &Path) -> Result<JoinResult> {
-        let mut result = self.register_join(ticket_text, requested_directory)?;
+        let result = self.register_join(ticket_text, requested_directory)?;
+        self.complete_join(result).await
+    }
+
+    pub async fn join_managed(
+        &self,
+        ticket_text: &str,
+        requested_directory: &Path,
+        owner: &str,
+        group: &str,
+        admission: &str,
+    ) -> Result<JoinResult> {
+        let result = self.register_join_mode(
+            ticket_text,
+            requested_directory,
+            Some((
+                parse_endpoint_id(owner)?,
+                ShareId::parse(group)?,
+                ShareId::parse(admission)?,
+            )),
+        )?;
+        self.complete_join(result).await
+    }
+
+    async fn complete_join(&self, mut result: JoinResult) -> Result<JoinResult> {
         let identity = identity::load_or_create(&self.paths)?;
         // An unavailable peer is an expected join state. The durable registration made above is
         // retained and run will continue retrying without requiring the ticket again. State and
@@ -232,6 +293,9 @@ impl App {
         };
         if share_ids.is_empty() {
             return Ok(RunCommandResult { shares_started: 0 });
+        }
+        if self.paths.authority_root().is_some() {
+            self.validate_authority_root()?;
         }
         for share_id in &share_ids {
             let config = self.paths.load_config(*share_id)?;
@@ -290,6 +354,9 @@ impl App {
             bail!("share {share_id} is currently in use by syncbox run");
         };
         let config = self.paths.load_config(share_id)?;
+        if config.managed || self.paths.load_management(share_id)?.is_some() {
+            bail!("managed shares must scan through syncbox run");
+        }
         if !config.initial_sync_complete {
             bail!(
                 "share {share_id} has not received its first remote manifest; run syncbox run first"
@@ -320,6 +387,7 @@ impl App {
             .load_runtime_status(share_id)?
             .unwrap_or_else(|| RuntimeStatus::stopped(now_ms));
         runtime.last_scan_at_ms = Some(now_ms);
+        runtime.scan_error = None;
         runtime.heartbeat_at_ms = now_ms;
         if scanned.changes > 0 {
             runtime.pending_updates = scanned.changes;
@@ -427,17 +495,20 @@ impl App {
             let stored = status.unwrap_or_else(|| RuntimeStatus::stopped(now_ms));
             let last_scan_at_ms = stored.last_scan_at_ms.or(Some(manifest.scanned_at_ms));
             let unsupported_items = unsupported_symlink_count(&manifest);
-            let runtime = if unsupported_items > 0 && assessment.runtime != RuntimeState::Stopped {
+            let local_error = stored.scan_error.is_some() || unsupported_items > 0;
+            let runtime = if local_error && assessment.runtime != RuntimeState::Stopped {
                 RuntimeState::Degraded
             } else {
                 assessment.runtime
             };
-            let health = if unsupported_items > 0 {
+            let health = if local_error {
                 SyncHealth::Error
             } else {
                 stored.health
             };
-            let last_error = if unsupported_items > 0 {
+            let last_error = if let Some(error) = stored.scan_error {
+                Some(error)
+            } else if unsupported_items > 0 {
                 Some("symbolic links are unsupported on Windows".to_owned())
             } else {
                 stored.last_error
@@ -451,6 +522,10 @@ impl App {
                 health: health.as_str().to_owned(),
                 files: manifest.entries.len(),
                 tombstones: manifest.tombstones.len(),
+                manifest_entries: manifest.entry_count(),
+                manifest_entry_limit: MAX_MANIFEST_ENTRIES,
+                manifest_bytes: self.paths.manifest_bytes(share_id)?,
+                manifest_byte_limit: MANIFEST_MAX_BYTES,
                 known_peers: peers.peers.len(),
                 connected_peers,
                 pending_downloads: stored.pending_downloads,
@@ -492,7 +567,11 @@ impl App {
         let active = lock_held && !heartbeat_stale && process_alive && status.process_id != 0;
         if active {
             Ok(RuntimeAssessment {
-                runtime: status.state,
+                runtime: if status.scan_error.is_some() {
+                    RuntimeState::Degraded
+                } else {
+                    status.state
+                },
                 heartbeat_stale: false,
                 last_recorded_state: None,
             })
@@ -544,6 +623,14 @@ impl App {
                 local_directory.display(),
                 data_root.display()
             );
+        }
+        if let Some(authority) = self.paths.authority_root() {
+            let authority = canonical_or_projected_path(authority)?;
+            if local_directory.starts_with(&authority) || authority.starts_with(local_directory) {
+                bail!(
+                    "local directory overlaps SYNCBOX_AUTHORITY_DIR; choose a different shared directory"
+                );
+            }
         }
         Ok(())
     }

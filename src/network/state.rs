@@ -36,6 +36,9 @@ pub struct ActiveShare {
     pub(crate) config: Arc<RwLock<ShareConfig>>,
     pub(crate) receive_lock: Arc<Mutex<()>>,
     pub(crate) operation_lock: Arc<Mutex<()>>,
+    pub(crate) managed: bool,
+    pub(crate) managed_owner: bool,
+    pub(crate) management_gate: Arc<Mutex<()>>,
     pub(super) runtime: Arc<std::sync::Mutex<ShareRuntime>>,
     pub(crate) manifest_generation: Arc<AtomicU64>,
     pub(crate) network_generation: Arc<AtomicU64>,
@@ -167,6 +170,17 @@ pub const fn unsupported_symlink_count(_manifest: &Manifest) -> usize {
 }
 
 pub fn scan_and_save(share: &Arc<ActiveShare>, config: &ShareConfig) -> Result<()> {
+    let result = scan_and_persist(share, config);
+    if let Err(error) = &result {
+        let message = format!("{error:#}");
+        update_runtime(share, |status, _| {
+            status.scan_error = Some(message.chars().take(4096).collect());
+        })?;
+    }
+    result
+}
+
+fn scan_and_persist(share: &Arc<ActiveShare>, config: &ShareConfig) -> Result<()> {
     let root = config_root(config)?;
     let snapshot = share.manifest_snapshot()?;
     let clock = share.paths.load_clock(share.share_id)?;
@@ -197,6 +211,7 @@ pub fn scan_and_save(share: &Arc<ActiveShare>, config: &ShareConfig) -> Result<(
     }
     update_runtime(share, |status, _| {
         status.last_scan_at_ms = Some(now_ms);
+        status.scan_error = None;
         if scanned.changes > 0 {
             status.pending_updates = scanned.changes;
         }
@@ -282,6 +297,17 @@ fn persist_runtime(
             }
             status.peer_connections = peers.snapshots();
             status.connected_peers = status.peer_connections.len();
+            if heartbeat
+                && share.managed_owner
+                && status.connected_peers == 0
+                && matches!(
+                    status.state,
+                    RuntimeState::Running | RuntimeState::Synchronizing
+                )
+            {
+                status.state = RuntimeState::WaitingForPeers;
+                status.health = SyncHealth::Offline;
+            }
         },
     );
     drop(runtime);

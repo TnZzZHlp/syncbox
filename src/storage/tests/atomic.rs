@@ -24,3 +24,14 @@ fn failed_streamed_state_write_preserves_the_previous_value() {
     assert_eq!(fs::read(&path).unwrap(), b"previous");
     assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn oversized_manifest_write_does_not_replace_previous_state() {
+    use super::super::atomic::atomic_write_json_bounded;
+
+    let temporary = TempDir::new().unwrap();
+    let path = temporary.path().join("manifest.json");
+    atomic_write_json_bounded(&path, &"ok", true, 5).unwrap();
+    assert!(atomic_write_json_bounded(&path, &"extra", true, 5).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"\"ok\"\n");
+}

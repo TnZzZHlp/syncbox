@@ -33,6 +33,7 @@ fn windows_retains_remote_symlink_as_unsupported_without_blocking_files() {
                 version: timestamp(2, remote_endpoint),
             },
         )]),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let files = vec![FilePayload {
@@ -299,6 +300,7 @@ fn remote_transfer_applies_file_and_directory_permissions() {
             ),
         ]),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let files = vec![FilePayload {
@@ -346,6 +348,7 @@ fn metadata_only_permission_updates_do_not_need_file_payloads() {
             directory_entry(0o755, timestamp(1, local_endpoint)),
         )]),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let share = active_share(&root, local.clone(), local_endpoint);
@@ -362,6 +365,7 @@ fn metadata_only_permission_updates_do_not_need_file_payloads() {
             directory_entry(0o700, timestamp(2, remote_endpoint)),
         )]),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let (transfer, pending_updates) = make_transfer_request(&share, &local, &remote).unwrap();
@@ -402,6 +406,7 @@ fn remote_transfer_applies_symlink_target_without_following_it() {
                 version: timestamp(2, remote_endpoint),
             },
         )]),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
 
@@ -447,6 +452,7 @@ fn file_updates_work_inside_a_previously_read_only_directory() {
             directory_entry(0o555, directory_version),
         )]),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let share = active_share(&root, local, local_endpoint);
@@ -463,6 +469,7 @@ fn file_updates_work_inside_a_previously_read_only_directory() {
             directory_entry(0o555, directory_version),
         )]),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let files = vec![FilePayload {
@@ -499,6 +506,7 @@ fn remote_transfer_replaces_a_file_with_a_directory() {
         )]),
         directories: BTreeMap::new(),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let share = active_share(&root, local, local_endpoint);
@@ -516,6 +524,7 @@ fn remote_transfer_replaces_a_file_with_a_directory() {
             directory_entry(0o750, timestamp(2, remote_endpoint)),
         )]),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let files = vec![FilePayload {
@@ -561,6 +570,7 @@ fn remote_transfer_replaces_an_empty_directory_with_a_file() {
             directory_entry(0o700, timestamp(1, local_endpoint)),
         )]),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let share = active_share(&root, local, local_endpoint);
@@ -575,6 +585,7 @@ fn remote_transfer_replaces_an_empty_directory_with_a_file() {
         )]),
         directories: BTreeMap::new(),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::from([(
             "entry/old.txt".to_owned(),
             Tombstone {

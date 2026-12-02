@@ -61,8 +61,20 @@ pub(super) fn read_json<T: DeserializeOwned>(path: &Path, max_bytes: u64) -> Res
 }
 
 pub(super) fn atomic_write_json<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()> {
+    atomic_write_json_bounded(path, value, private, u64::MAX)
+}
+
+pub(super) fn atomic_write_json_bounded<T: Serialize>(
+    path: &Path,
+    value: &T,
+    private: bool,
+    max_bytes: u64,
+) -> Result<()> {
     atomic_write_with(path, private, |file| {
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut writer = BoundedWriter {
+            inner: BufWriter::with_capacity(64 * 1024, file),
+            remaining: max_bytes,
+        };
         serde_json::to_writer(&mut writer, value)
             .context("unable to serialize persistent state")?;
         writer.write_all(b"\n")?;
@@ -70,6 +82,28 @@ pub(super) fn atomic_write_json<T: Serialize>(path: &Path, value: &T, private: b
             .flush()
             .context("unable to flush persistent state buffer")
     })
+}
+
+struct BoundedWriter<W> {
+    inner: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for BoundedWriter<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() as u64 > self.remaining {
+            return Err(std::io::Error::other(
+                "persistent state exceeds its maximum supported size",
+            ));
+        }
+        let written = self.inner.write(data)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 pub(super) fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<()> {

@@ -25,10 +25,11 @@ use crate::{
 
 mod atomic;
 mod locks;
+mod maintenance;
 
 use atomic::{
-    atomic_write, atomic_write_json, create_secure_dir, read_bounded, read_json,
-    sync_parent_directory,
+    atomic_write, atomic_write_json, atomic_write_json_bounded, create_secure_dir, read_bounded,
+    read_json, sync_parent_directory,
 };
 use locks::{acquire_lock, create_lock_file, try_acquire_lock};
 
@@ -39,16 +40,27 @@ const IDENTITY_KEY_BYTES: u64 = 32;
 #[derive(Clone, Debug)]
 pub struct DataPaths {
     root: PathBuf,
+    authority_root: Option<PathBuf>,
 }
 
 impl DataPaths {
     pub fn discover() -> Result<Self> {
+        let authority_root = std::env::var_os("SYNCBOX_AUTHORITY_DIR").map(PathBuf::from);
+        if authority_root
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            bail!("SYNCBOX_AUTHORITY_DIR must be an absolute path");
+        }
         if let Some(override_path) = std::env::var_os("SYNCBOX_DATA_DIR") {
             let root = PathBuf::from(override_path);
             if !root.is_absolute() {
                 bail!("SYNCBOX_DATA_DIR must be an absolute path");
             }
-            return Ok(Self { root });
+            return Ok(Self {
+                root,
+                authority_root,
+            });
         }
 
         #[cfg(unix)]
@@ -60,12 +72,30 @@ impl DataPaths {
             })?
             .data_local_dir()
             .join("syncbox");
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            authority_root,
+        })
     }
 
     #[cfg(test)]
     pub const fn from_root(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            authority_root: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_authority_root(self, root: PathBuf) -> Self {
+        Self {
+            authority_root: Some(root),
+            ..self
+        }
+    }
+
+    pub(crate) fn authority_root(&self) -> Option<&Path> {
+        self.authority_root.as_deref()
     }
 
     pub fn root(&self) -> &Path {
@@ -200,7 +230,12 @@ impl DataPaths {
         create_secure_dir(&staging.join("tmp"))?;
         let write_result = (|| -> Result<()> {
             atomic_write_json(&staging.join("config.json"), config, true)?;
-            atomic_write_json(&staging.join("manifest.json"), manifest, false)?;
+            atomic_write_json_bounded(
+                &staging.join("manifest.json"),
+                manifest,
+                false,
+                MANIFEST_MAX_BYTES,
+            )?;
             atomic_write_json(&staging.join("clock.json"), clock, true)?;
             atomic_write_json(&staging.join("known_peers.json"), peers, false)?;
             atomic_write_json(&staging.join("runtime-status.json"), runtime, false)?;
@@ -424,7 +459,22 @@ impl DataPaths {
 
     pub fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
         manifest.validate(manifest.share_id)?;
-        atomic_write_json(&self.share_manifest(manifest.share_id), manifest, false)
+        atomic_write_json_bounded(
+            &self.share_manifest(manifest.share_id),
+            manifest,
+            false,
+            MANIFEST_MAX_BYTES,
+        )
+    }
+
+    pub(crate) fn manifest_bytes(&self, share_id: ShareId) -> Result<u64> {
+        let path = self.share_manifest(share_id);
+        let metadata =
+            fs::metadata(&path).with_context(|| format!("unable to inspect {}", path.display()))?;
+        if !metadata.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        Ok(metadata.len())
     }
 
     pub fn load_clock(&self, share_id: ShareId) -> Result<ClockState> {

@@ -305,6 +305,7 @@ fn transfer_descriptors_accept_files_larger_than_sixteen_mib() {
         )]),
         directories: BTreeMap::new(),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let file = TransferFile {
@@ -332,6 +333,7 @@ fn transfer_request_reuses_authenticated_manifest() {
         )]),
         directories: BTreeMap::new(),
         symlinks: BTreeMap::new(),
+        management_epoch: None,
         tombstones: BTreeMap::new(),
     };
     let request = TransferRequest {

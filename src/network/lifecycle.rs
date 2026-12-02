@@ -16,6 +16,7 @@ use tracing::{error, warn};
 use super::{
     HANDSHAKE_TIMEOUT, MAX_INCOMING_HANDLERS, diagnostics,
     incoming::handle_incoming,
+    maintenance::{finish_checkpoint, reclaim_if_due, required_state},
     peer_sessions::sync_known_peers,
     registry::ShareRegistry,
     run_blocking,
@@ -286,6 +287,21 @@ pub async fn run_sync_cycle(endpoint: &Endpoint, registry: &ShareRegistry) {
 }
 
 pub async fn scan_active_share(share: &Arc<ActiveShare>) -> Result<bool> {
+    if !share.managed {
+        return scan_active_share_locked(share).await;
+    }
+    let _management = share.management_gate.lock().await;
+    let mut management = required_state(share)?;
+    if !management.role(share.local_endpoint_id)? {
+        return Ok(false);
+    }
+    run_blocking(|| finish_checkpoint(share, &mut management))?;
+    let scanned = scan_active_share_locked(share).await?;
+    let reclaimed = run_blocking(|| reclaim_if_due(share, &mut management))?;
+    Ok(scanned || reclaimed)
+}
+
+pub(super) async fn scan_active_share_locked(share: &Arc<ActiveShare>) -> Result<bool> {
     let config = share.config()?;
     if config.initial_sync_complete {
         let due = scan_due(

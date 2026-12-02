@@ -148,6 +148,15 @@ pub fn load_registry(
     let connections = Arc::new(ConnectionPool::default());
     for share_id in share_ids {
         let config = paths.load_config(*share_id)?;
+        let management = paths.load_management(*share_id)?;
+        let managed_owner = if let Some(management) = &management {
+            management.role(endpoint_id)?
+        } else {
+            if config.managed {
+                anyhow::bail!("share {share_id} is missing its management state");
+            }
+            false
+        };
         shares.insert(
             *share_id,
             Arc::new(ActiveShare {
@@ -156,6 +165,9 @@ pub fn load_registry(
                 config: Arc::new(RwLock::new(config)),
                 receive_lock: Arc::new(Mutex::new(())),
                 operation_lock: Arc::new(Mutex::new(())),
+                managed: management.is_some(),
+                managed_owner,
+                management_gate: Arc::new(Mutex::new(())),
                 runtime: Arc::new(std::sync::Mutex::new(ShareRuntime::default())),
                 manifest_generation: Arc::new(AtomicU64::new(0)),
                 network_generation: Arc::new(AtomicU64::new(0)),
