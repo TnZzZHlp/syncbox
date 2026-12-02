@@ -15,7 +15,7 @@ use super::{
     HANDSHAKE_TIMEOUT,
     auth::{make_client_hello, read_server_hello, validate_server_hello},
     io::{IO_IDLE_TIMEOUT, ProgressIo},
-    maintenance::{start_client_session, verify_initial_tree},
+    maintenance::start_client_session,
     run_blocking,
     scheduling::PeerSyncOutcome,
     state::{
@@ -76,8 +76,17 @@ pub async fn sync_with_peer(
         &expected_peer,
         nonce,
     )?;
-    start_client_session(share, expected_peer, &mut send, &mut recv).await?;
+    let ready = start_client_session(share, expected_peer, &mut send, &mut recv).await?;
     record_peer_connection(share, &connection)?;
+    if !ready {
+        send.inner_mut()
+            .finish()
+            .context("unable to finish P2P control stream")?;
+        return Ok(PeerSyncOutcome {
+            pending_downloads: 0,
+            pending_updates: 1,
+        });
+    }
     info!(
         share_id = %share.share_id,
         peer_endpoint_id = %expected_peer,
@@ -115,7 +124,6 @@ pub async fn sync_with_peer(
             let _operation_lock = share.operation_lock.lock().await;
             let mut updated_config = share.config()?;
             if !updated_config.initial_sync_complete {
-                run_blocking(|| verify_initial_tree(share))?;
                 updated_config.initial_sync_complete = true;
                 share.paths.save_config(&updated_config)?;
                 share.replace_config(updated_config.clone())?;
@@ -217,7 +225,6 @@ pub async fn sync_with_peer(
 
         let mut updated_config = share.config()?;
         if !updated_config.initial_sync_complete && applied.pending_downloads == 0 {
-            run_blocking(|| verify_initial_tree(share))?;
             updated_config.initial_sync_complete = true;
             share.paths.save_config(&updated_config)?;
             share.replace_config(updated_config.clone())?;

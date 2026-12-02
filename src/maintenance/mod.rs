@@ -1,178 +1,214 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, bail};
-use iroh::EndpointId;
-use rand::RngExt as _;
+use anyhow::{Result, bail, ensure};
+use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ShareId, parse_endpoint_id};
+use crate::{
+    manifest::MAX_MANIFEST_ENTRIES,
+    storage::MANIFEST_MAX_BYTES,
+    types::{ShareId, parse_endpoint_id},
+};
 
-mod checkpoint;
-mod retirement;
-#[cfg(test)]
-mod tests;
+mod ballot;
+pub use ballot::{Ballot, Choice, Decision, tally};
 
-pub use checkpoint::{Checkpoint, ManifestAck, capacity_warning};
-pub use retirement::{Approval, INACTIVITY_MS};
-
+pub const INACTIVITY_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const MAX_MEMBERS: usize = 64;
+pub const MAX_HISTORY: usize = 1024;
+
+pub const fn capacity_warning(entries: usize, bytes: u64) -> bool {
+    entries >= MAX_MANIFEST_ENTRIES * 80 / 100 || bytes >= MANIFEST_MAX_BYTES * 80 / 100
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Management {
-    pub(crate) share_id: ShareId,
-    pub(crate) owner: String,
+pub struct Control {
+    pub(crate) share: ShareId,
     pub(crate) group: ShareId,
+    pub(crate) seed: BTreeSet<String>,
+    pub(crate) members: BTreeSet<String>,
     pub(crate) epoch: u64,
-    pub(crate) checkpoint: Option<Checkpoint>,
-    pub(crate) installing: bool,
-    pub(crate) authority: Option<Authority>,
-    pub(crate) approval: Option<Approval>,
-    pub(crate) admission: Option<ShareId>,
+    pub(crate) history: Vec<Decision>,
+    pub(crate) ballots: BTreeMap<String, Ballot>,
+    pub(crate) seen: BTreeMap<String, u64>,
+    pub(crate) hints: BTreeMap<String, Hint>,
+    pub(crate) installing: Option<Install>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Authority {
-    pub(crate) members: BTreeMap<String, Member>,
-    pub(crate) retirement: Option<retirement::Retirement>,
+pub struct Hint {
+    pub(crate) digest: [u8; 32],
+    pub(crate) pressure: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Member {
-    pub(crate) seen_at_ms: u64,
-    pub(crate) retired: bool,
-    pub(crate) ack: Option<ManifestAck>,
-    pub(crate) admission: Option<ShareId>,
+pub struct Install {
+    pub(crate) digest: [u8; 32],
+    pub(crate) after: [u8; 32],
 }
 
-impl Management {
-    pub(crate) fn owner(share_id: ShareId, owner: EndpointId) -> Self {
-        Self {
-            authority: Some(Authority::default()),
-            ..Self::replica(share_id, owner, ShareId(rand::rng().random()), true)
+impl Control {
+    pub(crate) fn new(share: ShareId, seed: BTreeSet<String>, now: u64) -> Result<Self> {
+        ensure!(
+            !seed.is_empty() && seed.len() <= MAX_MEMBERS,
+            "invalid peer roster size"
+        );
+        for peer in &seed {
+            parse_endpoint_id(peer)?;
         }
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"syncbox-equal-roster-v1\0");
+        hash.update(share.as_bytes());
+        for peer in &seed {
+            hash.update(peer.as_bytes());
+        }
+        Ok(Self {
+            share,
+            group: ShareId(*hash.finalize().as_bytes()),
+            epoch: 1,
+            seen: seed.iter().map(|id| (id.clone(), now)).collect(),
+            members: seed.clone(),
+            seed,
+            history: Vec::new(),
+            ballots: BTreeMap::new(),
+            hints: BTreeMap::new(),
+            installing: None,
+        })
     }
 
-    pub(crate) fn replica(
-        share_id: ShareId,
-        owner: EndpointId,
-        group: ShareId,
-        initialized: bool,
-    ) -> Self {
-        Self {
-            share_id,
-            owner: owner.to_string(),
-            group,
-            epoch: u64::from(initialized),
-            checkpoint: None,
-            installing: false,
-            authority: None,
-            approval: None,
-            admission: None,
-        }
+    pub(crate) const fn round(&self) -> usize {
+        self.history.len()
     }
 
-    pub(crate) fn validate(&self, share_id: ShareId) -> Result<()> {
-        if self.share_id != share_id {
-            bail!("management state belongs to another share");
+    pub(crate) fn active(&self, id: EndpointId) -> bool {
+        self.members.contains(&id.to_string())
+    }
+
+    pub(crate) fn frozen(&self, local: EndpointId) -> bool {
+        !self.active(local)
+            || self.installing.is_some()
+            || self.ballots.contains_key(&local.to_string())
+    }
+
+    pub(crate) fn validate(&self, share: ShareId) -> Result<()> {
+        ensure!(
+            self.share == share && self.history.len() <= MAX_HISTORY,
+            "invalid P2P control state"
+        );
+        let initial = Self::new(share, self.seed.clone(), 0)?;
+        ensure!(
+            initial.group == self.group,
+            "P2P roster fingerprint does not match"
+        );
+        let mut expected = initial.members;
+        let mut epoch = 1;
+        for (round, decision) in self.history.iter().enumerate() {
+            decision.validate_shape(round, &expected)?;
+            match &decision.choice {
+                Choice::Retire(peer) => {
+                    expected.remove(peer);
+                }
+                Choice::Compact(_) => epoch += 1,
+                Choice::Reject => {}
+            }
         }
-        parse_endpoint_id(&self.owner)?;
-        if self.installing && self.checkpoint.is_none()
-            || self
-                .checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| !checkpoint.valid_for(self.epoch))
-            || (self.authority.is_some()
-                && (self.epoch == 0 || self.approval.is_some() || self.admission.is_some()))
-        {
-            bail!("invalid management epoch");
-        }
-        if let Some(approval) = &self.approval {
-            parse_endpoint_id(&approval.peer)?;
-        }
-        if let Some(authority) = &self.authority {
-            authority.validate(&self.owner, self.epoch)?;
+        ensure!(
+            expected == self.members && epoch == self.epoch,
+            "invalid P2P control history"
+        );
+        ensure!(
+            self.seen.keys().all(|id| self.members.contains(id))
+                && self.hints.keys().all(|id| self.members.contains(id)),
+            "invalid P2P observations"
+        );
+        ballot::validate_shapes(&self.ballots, self.round(), &self.members)?;
+        if let Some(install) = self.installing {
+            ensure!(
+                self.history
+                    .last()
+                    .is_some_and(|decision| decision.choice == Choice::Compact(install.digest))
+                    && install.digest != install.after,
+                "invalid P2P checkpoint journal"
+            );
         }
         Ok(())
     }
 
-    pub(crate) fn role(&self, local: EndpointId) -> Result<bool> {
-        let is_owner = parse_endpoint_id(&self.owner)? == local;
-        if is_owner != self.authority.is_some() {
-            bail!("management role does not match the local device identity");
+    pub(crate) fn record_ballot(&mut self, ballot: Ballot, verify: bool) -> Result<()> {
+        ballot.validate_shape(self.round(), &self.members)?;
+        if let Some(previous) = self.ballots.get(&ballot.voter) {
+            ensure!(
+                previous == &ballot,
+                "peer sent conflicting ballots for a P2P round"
+            );
+            return Ok(());
         }
-        Ok(is_owner)
+        if verify {
+            ballot.verify(self.share, self.group)?;
+        }
+        self.ballots.insert(ballot.voter.clone(), ballot);
+        Ok(())
     }
 
-    pub(crate) fn authority_mut(&mut self) -> Result<&mut Authority> {
-        self.authority
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("only the management owner can change membership"))
+    pub(crate) fn vote(&mut self, key: &SecretKey, choice: Choice) -> Result<()> {
+        let voter = key.public().to_string();
+        ensure!(
+            !self.ballots.contains_key(&voter) && self.round() < MAX_HISTORY,
+            "already voted or P2P history is full"
+        );
+        self.record_ballot(
+            Ballot::signed(self.share, self.group, self.round(), key, choice)?,
+            false,
+        )
     }
 
-    pub(crate) fn add(
+    pub(crate) fn approve_retirement(
         &mut self,
+        key: &SecretKey,
         peer: EndpointId,
-        now_ms: u64,
-        admission: Option<ShareId>,
+        now: u64,
     ) -> Result<()> {
         let peer = peer.to_string();
-        if self.owner == peer {
-            bail!("the owner is already a member");
-        }
-        let authority = self.authority_mut()?;
-        if let Some(existing) = authority.members.get(&peer) {
-            if !existing.retired || admission.is_none() || admission == existing.admission {
-                bail!("device is already enrolled or needs a new admission code");
-            }
-        } else if authority.members.len() >= MAX_MEMBERS {
-            bail!("management member limit reached");
-        }
-        authority.members.insert(
-            peer,
-            Member {
-                seen_at_ms: now_ms,
-                retired: false,
-                ack: None,
-                admission,
-            },
+        ensure!(
+            self.members.contains(&peer) && peer != key.public().to_string(),
+            "cannot retire this peer"
         );
-        authority.invalidate_membership();
+        ensure!(
+            self.members.len() >= 3,
+            "retiring this peer would lose the majority of the old roster"
+        );
+        if now.saturating_sub(*self.seen.get(&peer).unwrap_or(&now)) < INACTIVITY_MS {
+            bail!("peer has not been inactive for 30 days");
+        }
+        self.vote(key, Choice::Retire(peer))
+    }
+
+    pub(crate) fn next_decision(&self) -> Option<Decision> {
+        tally(&self.ballots, &self.members).map(|choice| Decision {
+            choice,
+            ballots: self.ballots.clone(),
+        })
+    }
+
+    pub(crate) fn append(&mut self, decision: Decision, install: Option<Install>) -> Result<()> {
+        ensure!(self.history.len() < MAX_HISTORY, "P2P history is full");
+        if let Choice::Retire(peer) = &decision.choice {
+            self.members.remove(peer);
+            self.seen.remove(peer);
+        }
+        if matches!(decision.choice, Choice::Compact(_)) {
+            self.epoch += 1;
+        }
+        self.history.push(decision);
+        self.ballots.clear();
+        self.hints.clear();
+        self.installing = install;
         Ok(())
     }
 }
 
-impl Authority {
-    fn validate(&self, owner: &str, epoch: u64) -> Result<()> {
-        if self.members.len() > MAX_MEMBERS || self.members.contains_key(owner) {
-            bail!("invalid managed membership");
-        }
-        for (id, member) in &self.members {
-            parse_endpoint_id(id)?;
-            if member
-                .ack
-                .as_ref()
-                .is_some_and(|ack| member.retired || ack.epoch != epoch)
-            {
-                bail!("invalid checkpoint acknowledgement");
-            }
-        }
-        if let Some(retirement) = &self.retirement {
-            retirement.validate(self)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn invalidate_membership(&mut self) {
-        self.retirement = None;
-        self.clear_acks();
-    }
-
-    pub(crate) fn clear_acks(&mut self) {
-        for member in self.members.values_mut() {
-            member.ack = None;
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

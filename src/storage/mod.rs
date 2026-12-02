@@ -40,27 +40,24 @@ const IDENTITY_KEY_BYTES: u64 = 32;
 #[derive(Clone, Debug)]
 pub struct DataPaths {
     root: PathBuf,
-    authority_root: Option<PathBuf>,
+    control_root: Option<PathBuf>,
 }
 
 impl DataPaths {
     pub fn discover() -> Result<Self> {
-        let authority_root = std::env::var_os("SYNCBOX_AUTHORITY_DIR").map(PathBuf::from);
-        if authority_root
+        let control_root = std::env::var_os("SYNCBOX_CONTROL_DIR").map(PathBuf::from);
+        if control_root
             .as_ref()
             .is_some_and(|path| !path.is_absolute())
         {
-            bail!("SYNCBOX_AUTHORITY_DIR must be an absolute path");
+            bail!("SYNCBOX_CONTROL_DIR must be an absolute path");
         }
         if let Some(override_path) = std::env::var_os("SYNCBOX_DATA_DIR") {
             let root = PathBuf::from(override_path);
             if !root.is_absolute() {
                 bail!("SYNCBOX_DATA_DIR must be an absolute path");
             }
-            return Ok(Self {
-                root,
-                authority_root,
-            });
+            return Ok(Self { root, control_root });
         }
 
         #[cfg(unix)]
@@ -72,30 +69,27 @@ impl DataPaths {
             })?
             .data_local_dir()
             .join("syncbox");
-        Ok(Self {
-            root,
-            authority_root,
-        })
+        Ok(Self { root, control_root })
     }
 
     #[cfg(test)]
     pub const fn from_root(root: PathBuf) -> Self {
         Self {
             root,
-            authority_root: None,
+            control_root: None,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_authority_root(self, root: PathBuf) -> Self {
+    pub(crate) fn with_control_root(self, root: PathBuf) -> Self {
         Self {
-            authority_root: Some(root),
+            control_root: Some(root),
             ..self
         }
     }
 
-    pub(crate) fn authority_root(&self) -> Option<&Path> {
-        self.authority_root.as_deref()
+    pub(crate) fn control_root(&self) -> Option<&Path> {
+        self.control_root.as_deref()
     }
 
     pub fn root(&self) -> &Path {

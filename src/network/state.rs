@@ -37,7 +37,7 @@ pub struct ActiveShare {
     pub(crate) receive_lock: Arc<Mutex<()>>,
     pub(crate) operation_lock: Arc<Mutex<()>>,
     pub(crate) managed: bool,
-    pub(crate) managed_owner: bool,
+    pub(crate) control_key: Option<iroh::SecretKey>,
     pub(crate) management_gate: Arc<Mutex<()>>,
     pub(super) runtime: Arc<std::sync::Mutex<ShareRuntime>>,
     pub(crate) manifest_generation: Arc<AtomicU64>,
@@ -106,6 +106,9 @@ impl ActiveShare {
             return Ok(Arc::clone(snapshot));
         }
         let manifest = self.paths.load_manifest(self.share_id)?;
+        if !self.managed && manifest.management_epoch.is_some() {
+            bail!("checkpoint manifest requires its P2P control state");
+        }
         let snapshot = Arc::new(ManifestSnapshot::from_validated(manifest));
         *cache = Some(Arc::clone(&snapshot));
         drop(cache);
@@ -298,7 +301,7 @@ fn persist_runtime(
             status.peer_connections = peers.snapshots();
             status.connected_peers = status.peer_connections.len();
             if heartbeat
-                && share.managed_owner
+                && share.managed
                 && status.connected_peers == 0
                 && matches!(
                     status.state,

@@ -176,7 +176,7 @@ pub(super) async fn refresh_peer_status(
         schedule.last_outcome.is_some() && schedule.last_attempted_generation == generation
     });
     let failed = schedules.values().any(|schedule| schedule.failures > 0);
-    if share.managed_owner {
+    if share.managed && outbound_members(share)?.is_empty() {
         update_runtime(share, |status, _| {
             if status.state == RuntimeState::Starting {
                 status.state = RuntimeState::WaitingForPeers;

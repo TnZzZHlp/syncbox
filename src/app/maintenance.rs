@@ -1,25 +1,20 @@
-use std::fs;
+use std::collections::BTreeSet;
 
 use anyhow::{Result, anyhow, bail, ensure};
 
 use crate::{
-    maintenance::{Approval, INACTIVITY_MS, Management, capacity_warning},
+    identity,
+    maintenance::{Choice, Control, INACTIVITY_MS, MAX_HISTORY, capacity_warning},
     manifest::current_time_ms,
     types::{ShareId, parse_endpoint_id},
 };
 
-use super::{
-    App,
-    directory::{canonical_or_projected_path, config_directory},
-};
+use super::{App, directory::canonical_or_projected_path};
 
 pub enum MaintenanceCommand {
-    Start { members: Vec<String>, solo: bool },
-    Follow { owner: String, group: String },
-    Add { peer: String },
-    ProposeRetirement { peer: String },
-    ApproveRetirement { peer: String, proposal: String },
-    Retire { proposal: String },
+    Configure { members: Vec<String>, solo: bool },
+    ApproveRetirement { peer: String },
+    Reject,
     Status,
 }
 
@@ -31,183 +26,138 @@ impl App {
             return self.maintenance_status(share);
         }
         let Some(_share_lock) = self.paths.try_acquire_share_lock(share)? else {
-            bail!("stop synchronization for this share before changing maintenance state");
+            bail!("stop synchronization for this share before changing P2P control state");
         };
-        let local = self.device_id()?;
+        self.validate_control_root()?;
+        let _control_lock = self.paths.acquire_control_lock(share)?;
+        let identity = identity::load_or_create(&self.paths)?;
+        let local = identity.endpoint_id();
         let stored = self.paths.load_management(share)?;
-        let authority_lock = if matches!(command, MaintenanceCommand::Start { .. })
-            || stored
-                .as_ref()
-                .is_some_and(|state| state.authority.is_some())
-        {
-            self.validate_authority_root()?;
-            Some(self.paths.acquire_authority_lock(share)?)
-        } else {
-            None
-        };
-        let stored = if authority_lock.is_some() {
-            self.paths.load_management(share)?
-        } else {
-            stored
-        };
         let mut config = self.paths.load_config(share)?;
         let now = current_time_ms();
         match command {
-            MaintenanceCommand::Start { members, solo } => {
-                if stored.is_some() || config.managed {
-                    bail!("share already has management configured");
-                }
-                if members.is_empty() != solo {
-                    bail!("list all members or explicitly use --solo");
-                }
-                if !config.initial_sync_complete {
-                    bail!("the management owner must have completed initial synchronization");
-                }
-                let mut management = Management::owner(share, local);
-                for member in &members {
-                    management.add(parse_endpoint_id(member)?, now, None)?;
-                }
-                self.paths.save_management(&management)?;
-                config.managed = true;
-                self.paths.save_config(&config)?;
-                Ok(format!(
-                    "Owner: {}\nGroup: {}",
-                    management.owner, management.group
-                ))
-            }
-            MaintenanceCommand::Follow { owner, group } => {
-                if stored.is_some() || config.managed {
-                    bail!("share already has management configured");
-                }
-                let owner = parse_endpoint_id(&owner)?;
-                if owner == local {
-                    bail!("the owner must use maintenance start");
-                }
-                if !config.initial_sync_complete {
-                    let root = config_directory(&config)?;
-                    self.ensure_directory_isolated_from_data_root(&root)?;
-                    if fs::read_dir(&root)?.next().transpose()?.is_some()
-                        || self.paths.load_manifest(share)?.entry_count() != 0
-                    {
-                        bail!(
-                            "a new managed member must join with an empty directory and manifest"
-                        );
-                    }
-                }
-                let management = Management::replica(
-                    share,
-                    owner,
-                    ShareId::parse(&group)?,
-                    config.initial_sync_complete,
+            MaintenanceCommand::Configure { members, solo } => {
+                ensure!(
+                    stored.is_none() && !config.managed,
+                    "share already has a maintenance configuration"
                 );
-                self.paths.save_management(&management)?;
+                ensure!(
+                    members.is_empty() != solo,
+                    "list every member including this device, or explicitly use --solo"
+                );
+                let roster: BTreeSet<String> = if solo {
+                    BTreeSet::from([local.to_string()])
+                } else {
+                    let roster = members.iter().cloned().collect::<BTreeSet<_>>();
+                    ensure!(
+                        roster.len() == members.len()
+                            && roster.len() >= 2
+                            && roster.contains(&local.to_string()),
+                        "P2P configuration needs the same complete roster including this device"
+                    );
+                    roster
+                };
+                let manifest = self.paths.load_manifest(share)?;
+                ensure!(
+                    manifest.management_epoch.is_none(),
+                    "existing checkpoint data cannot be enrolled as a new group"
+                );
+                ensure!(
+                    config.initial_sync_complete,
+                    "all members must complete ordinary synchronization before configuring P2P reclamation"
+                );
+                let state = Control::new(share, roster, now)?;
+                self.paths.save_management(&state)?;
                 config.managed = true;
                 self.paths.save_config(&config)?;
-                Ok(format!("Following owner {owner}"))
+                Ok(format!("P2P roster: {}", state.group))
             }
             command => {
-                let mut management = stored.ok_or_else(|| anyhow!("share is not managed"))?;
-                let owner = management.role(local)?;
-                if management.installing {
-                    bail!("run synchronization to finish installing the checkpoint first");
-                }
+                let mut state = stored.ok_or_else(|| anyhow!("share has no P2P control state"))?;
+                ensure!(
+                    state.active(local) && state.installing.is_none(),
+                    "this member cannot vote in its current state"
+                );
                 let output = match command {
-                    MaintenanceCommand::Add { peer } => {
-                        let code = ShareId::random();
-                        management.add(parse_endpoint_id(&peer)?, now, Some(code))?;
-                        format!("Enrolled {peer}\nAdmission: {code}")
+                    MaintenanceCommand::ApproveRetirement { peer } => {
+                        state.approve_retirement(
+                            &identity.secret_key(),
+                            parse_endpoint_id(&peer)?,
+                            now,
+                        )?;
+                        format!(
+                            "Approved retirement of {peer}; restart synchronization to exchange ballots"
+                        )
                     }
-                    MaintenanceCommand::ProposeRetirement { peer } => {
-                        let proposal = management
-                            .authority_mut()?
-                            .propose(parse_endpoint_id(&peer)?, now)?;
-                        format!("Peer: {peer}\nProposal: {proposal}")
-                    }
-                    MaintenanceCommand::ApproveRetirement { peer, proposal } => {
-                        let peer = parse_endpoint_id(&peer)?;
-                        if owner || peer == local || peer.to_string() == management.owner {
-                            bail!("only a remaining non-owner member can submit an approval");
-                        }
-                        management.approval = Some(Approval {
-                            peer: peer.to_string(),
-                            proposal: ShareId::parse(&proposal)?,
-                        });
-                        "Approval saved; run synchronization to deliver it to the owner".to_owned()
-                    }
-                    MaintenanceCommand::Retire { proposal } => {
-                        let peer = management
-                            .authority_mut()?
-                            .retire(ShareId::parse(&proposal)?, now)?;
-                        format!("Retired {peer}")
+                    MaintenanceCommand::Reject => {
+                        state.vote(&identity.secret_key(), Choice::Reject)?;
+                        "Rejection recorded; restart synchronization to exchange ballots".to_owned()
                     }
                     _ => unreachable!(),
                 };
-                self.paths.save_management(&management)?;
+                self.paths.save_management(&state)?;
                 Ok(output)
             }
         }
     }
 
-    pub(super) fn validate_authority_root(&self) -> Result<()> {
-        let directory = self.paths.authority_root().ok_or_else(|| {
-            anyhow!("configure a separate SYNCBOX_AUTHORITY_DIR for the management owner")
+    pub(super) fn validate_control_root(&self) -> Result<()> {
+        let path = self.paths.control_root().ok_or_else(|| {
+            anyhow!("configure an independent SYNCBOX_CONTROL_DIR on this device")
         })?;
-        let authority = canonical_or_projected_path(directory)?;
+        let control = canonical_or_projected_path(path)?;
         let data = canonical_or_projected_path(self.paths.root())?;
         ensure!(
-            !authority.starts_with(&data) && !data.starts_with(&authority),
-            "SYNCBOX_AUTHORITY_DIR must not overlap SYNCBOX_DATA_DIR"
+            !control.starts_with(&data) && !data.starts_with(&control),
+            "SYNCBOX_CONTROL_DIR must not overlap SYNCBOX_DATA_DIR"
         );
         ensure!(
-            self.find_share_for_directory(&authority)?.is_none(),
-            "SYNCBOX_AUTHORITY_DIR must not overlap any shared directory"
+            self.find_share_for_directory(&control)?.is_none(),
+            "SYNCBOX_CONTROL_DIR must not overlap any shared directory"
         );
         Ok(())
     }
 
     fn maintenance_status(&self, share: ShareId) -> Result<String> {
-        let Some(management) = self.paths.load_management(share)? else {
+        let Some(state) = self.paths.load_management(share)? else {
             if self.paths.load_config(share)?.managed {
-                bail!("management state is missing");
+                bail!("P2P control state is missing or this is a legacy v1.5.0 managed share");
             }
             return Ok("Automatic tombstone reclamation is disabled for this share".to_owned());
         };
         let snapshot = self.paths.load_manifest(share)?;
         let bytes = self.paths.manifest_bytes(share)?;
         let mut lines = vec![
-            format!("Owner: {}", management.owner),
-            format!("Group: {}", management.group),
-            format!("Epoch: {}", management.epoch),
-            format!("Checkpoint pending: {}", management.installing),
+            format!("P2P roster: {}", state.group),
+            format!("Epoch: {}", state.epoch),
+            format!("Decision round: {}/{MAX_HISTORY}", state.round()),
             format!(
                 "Capacity warning: {}",
                 capacity_warning(snapshot.entry_count(), bytes)
             ),
         ];
-        if let Some(authority) = management.authority {
-            let digest = snapshot.sync_digest_after_validation();
-            let now = current_time_ms();
-            for (id, member) in authority.members {
-                let state = if member.retired {
-                    "retired"
-                } else if now.saturating_sub(member.seen_at_ms) >= INACTIVITY_MS {
-                    "eligible for retirement"
-                } else {
-                    "active"
-                };
-                let confirmed = member.ack.is_some_and(|ack| ack.digest == digest);
-                lines.push(format!(
-                    "Member: {id} ({state}; checkpoint confirmed: {confirmed})"
-                ));
-            }
-            if let Some(retirement) = authority.retirement {
-                lines.push(format!(
-                    "Retirement proposal: {} for {} ({} approvals)",
-                    retirement.approval.proposal,
-                    retirement.approval.peer,
-                    retirement.approved_by.len()
-                ));
-            }
+        let now = current_time_ms();
+        for member in &state.seed {
+            let value = if !state.members.contains(member) {
+                "retired"
+            } else if state
+                .seen
+                .get(member)
+                .is_some_and(|seen| now.saturating_sub(*seen) >= INACTIVITY_MS)
+            {
+                "eligible for retirement"
+            } else {
+                "active"
+            };
+            lines.push(format!("Member: {member} ({value})"));
+        }
+        for ballot in state.ballots.values() {
+            let choice = match &ballot.choice {
+                Choice::Compact(_) => "checkpoint".to_owned(),
+                Choice::Reject => "reject".to_owned(),
+                Choice::Retire(peer) => format!("retire {peer}"),
+            };
+            lines.push(format!("Ballot: {} ({choice})", ballot.voter));
         }
         Ok(lines.join("\n"))
     }

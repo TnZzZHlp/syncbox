@@ -67,10 +67,10 @@ pub async fn run(
     share_ids: Vec<ShareId>,
     once: bool,
 ) -> Result<()> {
-    let _authority_locks = share_ids
+    let _control_locks = share_ids
         .iter()
-        .filter(|_| paths.authority_root().is_some())
-        .map(|&share_id| paths.acquire_authority_lock(share_id))
+        .filter(|_| paths.control_root().is_some())
+        .map(|&share_id| paths.acquire_control_lock(share_id))
         .collect::<Result<Vec<_>>>()?;
     let registry = load_registry(&paths, identity.endpoint_id(), &share_ids)?;
     if registry.shares.is_empty() {

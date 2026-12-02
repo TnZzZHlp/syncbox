@@ -95,7 +95,22 @@ async fn authenticated_connections_report_direct_paths_on_both_shares_until_disc
     .unwrap()
     .unwrap();
     for (share, peer) in [(local, server.id()), (remote, client.id())] {
-        let status = share.paths.load_runtime_status(share_id).unwrap().unwrap();
+        let status = timeout(Duration::from_secs(3), async {
+            loop {
+                refresh_heartbeat(share).unwrap();
+                let status = share.paths.load_runtime_status(share_id).unwrap().unwrap();
+                if status
+                    .peer_connections
+                    .iter()
+                    .any(|connection| connection.remote_addr.is_some())
+                {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("direct Iroh path was not observed");
         assert_eq!(status.connected_peers, 1);
         let [connection] = status.peer_connections.as_slice() else {
             panic!("expected one peer connection snapshot");

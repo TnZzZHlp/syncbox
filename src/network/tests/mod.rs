@@ -111,7 +111,7 @@ fn active_share(root: &Path, manifest: Manifest, endpoint: EndpointId) -> Arc<Ac
         receive_lock: Arc::new(Mutex::new(())),
         operation_lock: Arc::new(Mutex::new(())),
         managed: false,
-        managed_owner: false,
+        control_key: None,
         management_gate: Arc::new(Mutex::new(())),
         runtime: Arc::new(std::sync::Mutex::new(ShareRuntime::default())),
         manifest_generation: Arc::new(AtomicU64::new(0)),

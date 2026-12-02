@@ -15,7 +15,6 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     identity,
-    maintenance::Management,
     manifest::{
         MAX_MANIFEST_ENTRIES, Manifest, current_time_ms, scan_manifest,
         scan_manifest_cached_after_validation,
@@ -148,15 +147,6 @@ impl App {
         ticket_text: &str,
         requested_directory: &Path,
     ) -> Result<JoinResult> {
-        self.register_join_mode(ticket_text, requested_directory, None)
-    }
-
-    fn register_join_mode(
-        &self,
-        ticket_text: &str,
-        requested_directory: &Path,
-        managed: Option<(EndpointId, ShareId, ShareId)>,
-    ) -> Result<JoinResult> {
         // Parse before creating a directory or any local application state.
         let ticket = ShareTicket::parse(ticket_text)?;
         let local_directory = normalize_local_directory(requested_directory)?;
@@ -180,23 +170,6 @@ impl App {
         let endpoint_id = identity.endpoint_id();
         let now_ms = current_time_ms();
         let name = determine_share_name(&local_directory, None)?;
-        let management = if let Some((owner, group, admission)) = managed {
-            if owner == endpoint_id
-                || fs::read_dir(&local_directory)?
-                    .next()
-                    .transpose()?
-                    .is_some()
-            {
-                bail!(
-                    "a new managed member needs another device as its owner and an empty directory"
-                );
-            }
-            let mut management = Management::replica(ticket.share_id, owner, group, false);
-            management.admission = Some(admission);
-            Some(management)
-        } else {
-            None
-        };
         let mut initial_peer_strings: Vec<String> = ticket
             .initial_peers
             .iter()
@@ -227,7 +200,7 @@ impl App {
             // The manifest remains empty until a remote manifest has been fetched. This stops old
             // files that happened to be in a join target from being published prematurely.
             initial_sync_complete: false,
-            managed: management.is_some(),
+            managed: false,
         };
         let manifest = Manifest::empty(ticket.share_id, now_ms);
         let mut runtime = RuntimeStatus::stopped(now_ms);
@@ -237,9 +210,6 @@ impl App {
         self.paths
             .create_share_state(&config, &manifest, &ClockState::new(), &peers, &runtime)?;
 
-        if let Some(management) = management {
-            self.paths.save_management(&management)?;
-        }
         Ok(JoinResult {
             name,
             share_id: ticket.share_id,
@@ -251,31 +221,7 @@ impl App {
     }
 
     pub async fn join(&self, ticket_text: &str, requested_directory: &Path) -> Result<JoinResult> {
-        let result = self.register_join(ticket_text, requested_directory)?;
-        self.complete_join(result).await
-    }
-
-    pub async fn join_managed(
-        &self,
-        ticket_text: &str,
-        requested_directory: &Path,
-        owner: &str,
-        group: &str,
-        admission: &str,
-    ) -> Result<JoinResult> {
-        let result = self.register_join_mode(
-            ticket_text,
-            requested_directory,
-            Some((
-                parse_endpoint_id(owner)?,
-                ShareId::parse(group)?,
-                ShareId::parse(admission)?,
-            )),
-        )?;
-        self.complete_join(result).await
-    }
-
-    async fn complete_join(&self, mut result: JoinResult) -> Result<JoinResult> {
+        let mut result = self.register_join(ticket_text, requested_directory)?;
         let identity = identity::load_or_create(&self.paths)?;
         // An unavailable peer is an expected join state. The durable registration made above is
         // retained and run will continue retrying without requiring the ticket again. State and
@@ -294,8 +240,8 @@ impl App {
         if share_ids.is_empty() {
             return Ok(RunCommandResult { shares_started: 0 });
         }
-        if self.paths.authority_root().is_some() {
-            self.validate_authority_root()?;
+        if self.paths.control_root().is_some() {
+            self.validate_control_root()?;
         }
         for share_id in &share_ids {
             let config = self.paths.load_config(*share_id)?;
@@ -366,6 +312,9 @@ impl App {
         let root = config_directory(&config)?;
         self.ensure_directory_isolated_from_data_root(&root)?;
         let manifest = self.paths.load_manifest(share_id)?;
+        if manifest.management_epoch.is_some() {
+            bail!("checkpoint manifest requires its P2P control state");
+        }
         let clock = self.paths.load_clock(share_id)?;
         let now_ms = current_time_ms();
         let scanned = scan_manifest_cached_after_validation(
@@ -624,11 +573,11 @@ impl App {
                 data_root.display()
             );
         }
-        if let Some(authority) = self.paths.authority_root() {
+        if let Some(authority) = self.paths.control_root() {
             let authority = canonical_or_projected_path(authority)?;
             if local_directory.starts_with(&authority) || authority.starts_with(local_directory) {
                 bail!(
-                    "local directory overlaps SYNCBOX_AUTHORITY_DIR; choose a different shared directory"
+                    "local directory overlaps SYNCBOX_CONTROL_DIR; choose a different shared directory"
                 );
             }
         }

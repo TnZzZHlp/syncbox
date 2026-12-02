@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::{
-    identity::DeviceIdentity,
+    identity::{self, DeviceIdentity},
     storage::DataPaths,
     types::{RuntimeState, ShareId, SyncHealth},
 };
@@ -149,13 +149,26 @@ pub fn load_registry(
     for share_id in share_ids {
         let config = paths.load_config(*share_id)?;
         let management = paths.load_management(*share_id)?;
-        let managed_owner = if let Some(management) = &management {
-            management.role(endpoint_id)?
+        let control_key = if let Some(control) = &management {
+            anyhow::ensure!(
+                config.initial_sync_complete && control.seed.contains(&endpoint_id.to_string()),
+                "local device is not configured for this P2P roster"
+            );
+            let identity = identity::load_existing(paths)?.ok_or_else(|| {
+                anyhow::anyhow!("P2P control state requires the original device identity")
+            })?;
+            anyhow::ensure!(
+                identity.endpoint_id() == endpoint_id,
+                "P2P signing identity does not match the transport"
+            );
+            Some(identity.secret_key())
         } else {
             if config.managed {
-                anyhow::bail!("share {share_id} is missing its management state");
+                anyhow::bail!(
+                    "share {share_id} is missing its P2P control state; v1.5.0 owner-mode shares require migration"
+                );
             }
-            false
+            None
         };
         shares.insert(
             *share_id,
@@ -166,7 +179,7 @@ pub fn load_registry(
                 receive_lock: Arc::new(Mutex::new(())),
                 operation_lock: Arc::new(Mutex::new(())),
                 managed: management.is_some(),
-                managed_owner,
+                control_key,
                 management_gate: Arc::new(Mutex::new(())),
                 runtime: Arc::new(std::sync::Mutex::new(ShareRuntime::default())),
                 manifest_generation: Arc::new(AtomicU64::new(0)),

@@ -1,15 +1,17 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
-use tracing::warn;
 
 use crate::{
     frame,
-    maintenance::{Approval, Checkpoint, Management, ManifestAck, capacity_warning},
+    maintenance::{
+        Ballot, Choice, Control, Decision, Hint, MAX_HISTORY, MAX_MEMBERS, capacity_warning,
+    },
     manifest::current_time_ms,
+    types::{ShareId, parse_endpoint_id},
 };
 
 use super::{
@@ -21,60 +23,92 @@ use super::{
 };
 
 mod checkpoint;
+pub(super) use checkpoint::finish_checkpoint;
+use checkpoint::{apply_decision, verify_deleted_paths};
 
-use checkpoint::{accept_epoch, empty_digest, require_empty_join, verify_deleted_paths};
-pub(super) use checkpoint::{finish_checkpoint, reclaim_if_due, verify_initial_tree};
-
-const MAX_MANAGEMENT_FRAME_BYTES: usize = 4096;
+const CONTROL_BYTES: usize = 512 * 1024;
+const HISTORY_BATCH: usize = 8;
+const READINESS_WINDOW_MS: u64 = 5 * 60 * 1000;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum SessionMode {
     Unmanaged,
-    Managed {
-        group: crate::types::ShareId,
-        epoch: u64,
-        digest: [u8; 32],
-        approval: Option<Approval>,
-        admission: Option<crate::types::ShareId>,
-    },
+    Mesh { group: ShareId, round: usize },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EpochOffer {
-    epoch: u64,
-    advance: Option<Checkpoint>,
-    candidate: Option<[u8; 32]>,
+struct Packet {
+    round: usize,
+    base: usize,
+    history: Vec<Decision>,
+    ballots: BTreeMap<String, Ballot>,
+    hint: Option<Hint>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EpochAccepted {
+struct Stamp {
+    round: usize,
     epoch: u64,
-    confirmation: Option<[u8; 32]>,
+    lineage: [u8; 32],
+    frozen: bool,
 }
 
-pub(super) struct SessionConfirmation {
-    management: Management,
-    peer: String,
-    confirmed: Option<[u8; 32]>,
-}
-
-pub(super) fn required_state(share: &ActiveShare) -> Result<Management> {
+fn required_state(share: &ActiveShare) -> Result<Control> {
     share
         .paths
         .load_management(share.share_id)?
-        .ok_or_else(|| anyhow!("management state is missing"))
+        .ok_or_else(|| anyhow!("P2P control state is missing"))
 }
 
 pub(super) fn outbound_members(share: &ActiveShare) -> Result<Vec<EndpointId>> {
     let state = required_state(share)?;
-    if state.role(share.local_endpoint_id)? {
-        Ok(Vec::new())
-    } else {
-        Ok(vec![crate::types::parse_endpoint_id(&state.owner)?])
+    if !state.active(share.local_endpoint_id) {
+        return Ok(Vec::new());
     }
+    state
+        .members
+        .iter()
+        .map(|peer| parse_endpoint_id(peer))
+        .filter(|peer| {
+            peer.as_ref().is_err()
+                || peer
+                    .as_ref()
+                    .is_ok_and(|id| initiates(share.local_endpoint_id, *id))
+        })
+        .collect()
+}
+
+fn initiates(local: EndpointId, remote: EndpointId) -> bool {
+    local.as_bytes() < remote.as_bytes()
+}
+
+pub(super) async fn drive(share: &Arc<ActiveShare>) -> Result<bool> {
+    let mut state = required_state(share)?;
+    run_blocking(|| finish_checkpoint(share, &mut state))?;
+    let scanned = if state.frozen(share.local_endpoint_id) {
+        false
+    } else {
+        scan_active_share_locked(share).await?
+    };
+    run_blocking(|| evaluate(share, &mut state, false))?;
+    Ok(scanned)
+}
+
+pub(super) async fn read_mode(recv: &mut RecvStream) -> Result<SessionMode> {
+    timeout(HANDSHAKE_TIMEOUT, frame::read_json(recv, 1024))
+        .await
+        .context("timed out reading synchronization mode")?
+}
+
+async fn read<T: serde::de::DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
+    frame::read_json(recv, CONTROL_BYTES).await
+}
+
+async fn write<T: Serialize + Sync>(send: &mut SendStream, value: &T) -> Result<()> {
+    frame::write_json(send, value, CONTROL_BYTES).await
 }
 
 pub(super) async fn start_client_session(
@@ -82,77 +116,30 @@ pub(super) async fn start_client_session(
     peer: EndpointId,
     send: &mut SendStream,
     recv: &mut RecvStream,
-) -> Result<()> {
+) -> Result<bool> {
     if !share.managed {
-        return write_management_frame(send, &SessionMode::Unmanaged).await;
+        write(send, &SessionMode::Unmanaged).await?;
+        return Ok(true);
     }
-    let mut management = required_state(share)?;
-    ensure!(
-        !management.role(share.local_endpoint_id)? && management.owner == peer.to_string(),
-        "managed shares require synchronization with their owner"
-    );
-    run_blocking(|| finish_checkpoint(share, &mut management))?;
-    if management.epoch == 0 {
-        require_empty_join(share)?;
-    }
-    let snapshot = share.manifest_snapshot()?;
-    write_management_frame(
+    let mut state = session_state(share, peer, true)?;
+    write(
         send,
-        &SessionMode::Managed {
-            group: management.group,
-            epoch: management.epoch,
-            digest: snapshot.digest,
-            approval: management.approval.clone(),
-            admission: management.admission,
+        &SessionMode::Mesh {
+            group: state.group,
+            round: state.round(),
         },
     )
     .await?;
-    let offer: EpochOffer = read_management_frame(recv).await?;
-    run_blocking(|| accept_epoch(share, &mut management, &offer, &snapshot))?;
-    scan_active_share_locked(share).await?;
-    let confirmation = if let Some(candidate) = offer.candidate
-        && cfg!(unix)
-    {
-        let snapshot = share.manifest_snapshot()?;
-        if snapshot.digest == candidate && !snapshot.manifest.tombstones.is_empty() {
-            match run_blocking(|| verify_deleted_paths(share, &snapshot.manifest)) {
-                Ok(()) => Some(candidate),
-                Err(error) => {
-                    warn!(share_id = %share.share_id, error = %format_args!("{error:#}"), "unable to confirm checkpoint deletions");
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    write_management_frame(
-        send,
-        &EpochAccepted {
-            epoch: management.epoch,
-            confirmation,
-        },
-    )
-    .await
-}
-
-pub(super) async fn read_mode(recv: &mut RecvStream) -> Result<SessionMode> {
-    timeout(HANDSHAKE_TIMEOUT, read_management_frame(recv))
-        .await
-        .context("timed out reading synchronization mode")?
-}
-
-async fn read_management_frame<T: serde::de::DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
-    frame::read_json(recv, MAX_MANAGEMENT_FRAME_BYTES).await
-}
-
-async fn write_management_frame<T: Serialize + Sync>(
-    send: &mut SendStream,
-    value: &T,
-) -> Result<()> {
-    frame::write_json(send, value, MAX_MANAGEMENT_FRAME_BYTES).await
+    refresh_session(share, &mut state).await?;
+    let peer_round: usize = read(recv).await?;
+    ensure!(peer_round <= MAX_HISTORY, "invalid P2P round");
+    write(send, &packet_for(share, &state, peer_round)?).await?;
+    let packet: Packet = read(recv).await?;
+    run_blocking(|| ingest(share, &mut state, peer, packet))?;
+    let local = stamp(share, &state)?;
+    write(send, &local).await?;
+    let remote: Stamp = read(recv).await?;
+    Ok(!local.frozen && local == remote && state.active(peer))
 }
 
 pub(super) async fn start_server_session(
@@ -161,120 +148,213 @@ pub(super) async fn start_server_session(
     mode: SessionMode,
     send: &mut SendStream,
     recv: &mut RecvStream,
-) -> Result<Option<SessionConfirmation>> {
+) -> Result<bool> {
     if !share.managed {
         ensure!(
             matches!(mode, SessionMode::Unmanaged),
-            "share is not a managed owner"
+            "share does not have this P2P configuration"
         );
+        return Ok(true);
+    }
+    let SessionMode::Mesh { group, round } = mode else {
+        bail!("share requires a P2P roster");
+    };
+    let mut state = session_state(share, peer, false)?;
+    ensure!(
+        state.group == group && round <= MAX_HISTORY,
+        "peer has a different P2P roster"
+    );
+    write(send, &state.round()).await?;
+    refresh_session(share, &mut state).await?;
+    let packet: Packet = read(recv).await?;
+    run_blocking(|| ingest(share, &mut state, peer, packet))?;
+    write(send, &packet_for(share, &state, round)?).await?;
+    let remote: Stamp = read(recv).await?;
+    let local = stamp(share, &state)?;
+    write(send, &local).await?;
+    Ok(!local.frozen && local == remote && state.active(peer))
+}
+
+fn session_state(share: &ActiveShare, remote: EndpointId, client: bool) -> Result<Control> {
+    let state = required_state(share)?;
+    ensure!(
+        remote != share.local_endpoint_id
+            && initiates(share.local_endpoint_id, remote) == client
+            && state.active(share.local_endpoint_id)
+            && state.active(remote),
+        "peer is not part of this P2P session or has been retired"
+    );
+    Ok(state)
+}
+
+async fn refresh_session(share: &Arc<ActiveShare>, state: &mut Control) -> Result<()> {
+    run_blocking(|| finish_checkpoint(share, state))?;
+    if !state.frozen(share.local_endpoint_id) {
+        scan_active_share_locked(share).await?;
+    }
+    Ok(())
+}
+
+fn hint(share: &ActiveShare, state: &Control) -> Result<Option<Hint>> {
+    if !cfg!(unix) || state.frozen(share.local_endpoint_id) {
         return Ok(None);
     }
-    let SessionMode::Managed {
-        group,
-        epoch,
-        digest,
-        approval,
-        admission,
-    } = mode
-    else {
-        bail!("managed share requires enrollment before synchronization");
-    };
-    let mut management = required_state(share)?;
-    let peer = peer.to_string();
-    ensure!(
-        management.role(share.local_endpoint_id)? && management.group == group,
-        "peer did not contact the configured management owner"
-    );
-    let authority = management.authority_mut()?;
-    ensure!(
-        authority
-            .members
-            .get(&peer)
-            .is_some_and(|member| !member.retired && member.admission == admission),
-        "peer is not an active managed member"
-    );
-    authority.observe(&peer, approval.as_ref(), current_time_ms());
-    share.paths.save_management(&management)?;
-    run_blocking(|| finish_checkpoint(share, &mut management))?;
-    let advance = if epoch == management.epoch || epoch == 0 {
-        if epoch == 0 {
-            ensure!(
-                digest == empty_digest(share),
-                "managed bootstrap did not start from an empty manifest"
-            );
-        }
-        None
-    } else {
-        Some(management.checkpoint.filter(|checkpoint| checkpoint.before == (ManifestAck { epoch, digest }))
-            .ok_or_else(|| anyhow!("peer does not have the required checkpoint; re-enroll from an empty directory"))?)
-    };
-    scan_active_share_locked(share).await?;
     let snapshot = share.manifest_snapshot()?;
-    let epoch = management.epoch;
-    let candidate = if !snapshot.manifest.tombstones.is_empty()
-        && capacity_warning(
+    if snapshot.manifest.tombstones.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Hint {
+        digest: snapshot.digest,
+        pressure: capacity_warning(
             snapshot.manifest.entry_count(),
             share.paths.manifest_bytes(share.share_id)?,
-        )
-        && management.authority_mut()?.members[&peer].ack
-            != Some(ManifestAck {
-                epoch,
-                digest: snapshot.digest,
-            }) {
-        Some(snapshot.digest)
-    } else {
-        None
-    };
-    write_management_frame(
-        send,
-        &EpochOffer {
-            epoch: management.epoch,
-            advance,
-            candidate,
-        },
-    )
-    .await?;
-    let accepted: EpochAccepted = read_management_frame(recv).await?;
-    ensure!(
-        accepted.epoch == management.epoch
-            && (accepted.confirmation.is_none() || accepted.confirmation == candidate),
-        "peer did not accept the current management epoch"
-    );
-    Ok(Some(SessionConfirmation {
-        management,
-        peer,
-        confirmed: accepted.confirmation,
+        ),
     }))
 }
 
-impl SessionConfirmation {
-    pub(super) fn record(
-        mut self,
-        share: &ActiveShare,
-        peer_digest: [u8; 32],
-        current_digest: [u8; 32],
-    ) -> Result<()> {
-        let epoch = self.management.epoch;
-        let member = self
-            .management
-            .authority_mut()?
-            .members
-            .get_mut(&self.peer)
-            .ok_or_else(|| anyhow!("managed member is unavailable"))?;
-        let ack = if self.confirmed == Some(peer_digest) && peer_digest == current_digest {
-            Some(ManifestAck {
-                epoch,
-                digest: peer_digest,
-            })
-        } else {
-            member
-                .ack
-                .filter(|ack| ack.digest == peer_digest && peer_digest == current_digest)
-        };
-        if ack != member.ack {
-            member.ack = ack;
-            share.paths.save_management(&self.management)?;
-        }
-        Ok(())
+fn packet_for(share: &ActiveShare, state: &Control, remote_round: usize) -> Result<Packet> {
+    let end = state.round();
+    let base = end.min(remote_round);
+    Ok(Packet {
+        round: end,
+        base,
+        history: state.history[base..end.min(base + HISTORY_BATCH)].to_vec(),
+        ballots: state.ballots.clone(),
+        hint: hint(share, state)?,
+    })
+}
+
+fn stamp(share: &ActiveShare, state: &Control) -> Result<Stamp> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(state.group.as_bytes());
+    for decision in &state.history {
+        let bytes = serde_json::to_vec(&decision.choice)?;
+        hash.update(&bytes);
+        hash.update(b"\n");
     }
+    Ok(Stamp {
+        round: state.round(),
+        epoch: state.epoch,
+        lineage: *hash.finalize().as_bytes(),
+        frozen: state.frozen(share.local_endpoint_id),
+    })
+}
+
+fn ingest(
+    share: &ActiveShare,
+    state: &mut Control,
+    remote: EndpointId,
+    packet: Packet,
+) -> Result<()> {
+    ensure!(
+        packet.base <= state.round()
+            && packet.round <= MAX_HISTORY
+            && packet.history.len() <= HISTORY_BATCH
+            && packet.base + packet.history.len() <= packet.round
+            && packet.ballots.len() <= MAX_MEMBERS,
+        "invalid P2P control packet"
+    );
+    for (index, decision) in packet.history.into_iter().enumerate() {
+        let round = packet.base + index;
+        if let Some(known) = state.history.get(round) {
+            ensure!(
+                known.choice == decision.choice,
+                "conflicting P2P decision history"
+            );
+        } else {
+            decision.verify(state.share, state.group, round, &state.members)?;
+            for (id, ballot) in &decision.ballots {
+                ensure!(
+                    state
+                        .ballots
+                        .get(id)
+                        .is_none_or(|previous| previous == ballot),
+                    "peer sent an equivocal P2P certificate"
+                );
+            }
+            apply_decision(share, state, decision)?;
+        }
+    }
+    let peer = remote.to_string();
+    if state.members.contains(&peer) {
+        let now = current_time_ms();
+        let seen = state.seen.entry(peer.clone()).or_default();
+        *seen = (*seen).max(now);
+        if packet.round == state.round() {
+            for (id, ballot) in packet.ballots {
+                ensure!(id == ballot.voter, "unexpected P2P ballot author");
+                state.record_ballot(ballot, true)?;
+            }
+            if let Some(value) = packet.hint {
+                state.hints.insert(peer, value);
+            } else {
+                state.hints.remove(&peer);
+            }
+        }
+    }
+    evaluate(share, state, true)
+}
+
+fn evaluate(share: &ActiveShare, state: &mut Control, save: bool) -> Result<()> {
+    if !state.active(share.local_endpoint_id) {
+        return Ok(());
+    }
+    if let Some(decision) = state.next_decision() {
+        return apply_decision(share, state, decision);
+    }
+    let mut changed = save;
+    if !state.frozen(share.local_endpoint_id) && state.round() < MAX_HISTORY {
+        let local = hint(share, state)?;
+        let remote_proposal = state
+            .ballots
+            .values()
+            .find_map(|ballot| match &ballot.choice {
+                Choice::Compact(digest) => Some(*digest),
+                _ => None,
+            });
+        let local_id = share.local_endpoint_id.to_string();
+        let now = current_time_ms();
+        let propose = state.ballots.is_empty()
+            && local.is_some_and(|value| {
+                let peer_hints = state.members.iter().filter(|id| *id != &local_id);
+                peer_hints.clone().all(|peer| {
+                    state.seen.get(peer).is_some_and(|seen| {
+                        now.checked_sub(*seen)
+                            .is_some_and(|age| age <= READINESS_WINDOW_MS)
+                    }) && state
+                        .hints
+                        .get(peer)
+                        .is_some_and(|other| other.digest == value.digest)
+                }) && (value.pressure
+                    || peer_hints
+                        .filter_map(|id| state.hints.get(id))
+                        .any(|other| other.pressure))
+            });
+        if let Some(digest) =
+            remote_proposal.or_else(|| local.filter(|_| propose).map(|hint| hint.digest))
+        {
+            let choice = if local.is_some_and(|value| value.digest == digest)
+                && verify_deleted_paths(share, &share.manifest_snapshot()?.manifest).is_ok()
+            {
+                Choice::Compact(digest)
+            } else {
+                Choice::Reject
+            };
+            state.vote(
+                share
+                    .control_key
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("P2P signing identity is missing"))?,
+                choice,
+            )?;
+            changed = true;
+        }
+    }
+    if let Some(decision) = state.next_decision() {
+        return apply_decision(share, state, decision);
+    }
+    if changed {
+        share.paths.save_management(state)?;
+    }
+    Ok(())
 }

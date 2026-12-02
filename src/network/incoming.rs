@@ -148,9 +148,15 @@ async fn handle_sync_stream(
     } else {
         None
     };
-    let confirmation =
-        start_server_session(&share, peer_endpoint_id, mode, &mut send, &mut recv).await?;
+    let ready = start_server_session(&share, peer_endpoint_id, mode, &mut send, &mut recv).await?;
     record_peer_connection(&share, connection)?;
+    if !ready {
+        send.inner_mut()
+            .finish()
+            .context("unable to finish P2P control stream")?;
+        let _ = timeout(Duration::from_secs(5), send.inner_mut().stopped()).await;
+        return Ok(());
+    }
     let request: SyncRequest = read_json_frame(&mut recv).await?;
     validate_sync_request(&request, share.share_id)?;
     let (local_manifest, known_peers) = {
@@ -161,9 +167,6 @@ async fn handle_sync_stream(
         (local_snapshot, known_peers)
     };
     let local_digest = local_manifest.digest;
-    if let Some(confirmation) = confirmation {
-        confirmation.record(&share, request.manifest_digest, local_digest)?;
-    }
     write_json_frame(
         &mut send,
         &SyncResponse {
@@ -184,7 +187,7 @@ async fn handle_sync_stream(
         update_runtime(&share, |status, now_ms| {
             status.last_connection_at_ms = Some(now_ms);
             status.pending_downloads = 0;
-            if share.managed_owner && unsupported_items == 0 {
+            if share.managed && unsupported_items == 0 {
                 status.state = RuntimeState::Running;
                 status.health = SyncHealth::Synchronized;
                 status.last_sync_at_ms = Some(now_ms);
@@ -204,7 +207,7 @@ async fn handle_sync_stream(
         return Ok(());
     }
 
-    if share.managed_owner {
+    if share.managed {
         update_runtime(&share, |status, _| {
             status.state = RuntimeState::Synchronizing;
             status.health = SyncHealth::Pending;

@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 const MIN_BINARY_SEARCH_PEERS: usize = 64;
 
 pub const FORMAT_VERSION: u16 = 1;
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 /// `ShareTickets` only carry credentials and peer addresses. Their version remains stable across
 /// wire-protocol upgrades so an existing ticket can still be used after both peers upgrade.
 pub const TICKET_PROTOCOL_VERSION: u16 = 1;
