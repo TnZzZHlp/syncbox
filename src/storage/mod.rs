@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod atomic;
+mod causal;
 mod locks;
 mod maintenance;
 
@@ -32,6 +33,10 @@ use atomic::{
     read_json, sync_parent_directory,
 };
 use locks::{acquire_lock, create_lock_file, try_acquire_lock};
+
+#[cfg(unix)]
+pub(crate) use causal::ParentMode;
+pub(crate) use causal::{CausalStore, Installation, flush_directory, replace_materialized};
 
 pub(crate) const SMALL_STATE_MAX_BYTES: u64 = 1024 * 1024;
 pub(crate) const MANIFEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -80,7 +85,7 @@ impl DataPaths {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_control_root(self, root: PathBuf) -> Self {
         Self {
             control_root: Some(root),
@@ -228,11 +233,14 @@ impl DataPaths {
                 &staging.join("manifest.json"),
                 manifest,
                 false,
-                MANIFEST_MAX_BYTES,
+                manifest_file_limit(config.causal),
             )?;
             atomic_write_json(&staging.join("clock.json"), clock, true)?;
             atomic_write_json(&staging.join("known_peers.json"), peers, false)?;
             atomic_write_json(&staging.join("runtime-status.json"), runtime, false)?;
+            if config.causal {
+                causal::prepare(&staging, share_id, config.initial_sync_complete)?;
+            }
             fs::rename(&staging, &target).with_context(|| {
                 format!(
                     "unable to publish registered share directory {}",
@@ -446,19 +454,35 @@ impl DataPaths {
     }
 
     pub fn load_manifest(&self, share_id: ShareId) -> Result<Manifest> {
-        let manifest: Manifest = read_json(&self.share_manifest(share_id), MANIFEST_MAX_BYTES)?;
+        let limit = self.registered_manifest_file_limit(share_id)?;
+        let manifest: Manifest = read_json(&self.share_manifest(share_id), limit)?;
         manifest.validate(share_id)?;
         Ok(manifest)
     }
 
     pub fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
         manifest.validate(manifest.share_id)?;
+        let limit = self.registered_manifest_file_limit(manifest.share_id)?;
         atomic_write_json_bounded(
             &self.share_manifest(manifest.share_id),
             manifest,
             false,
-            MANIFEST_MAX_BYTES,
+            limit,
         )
+    }
+
+    fn registered_manifest_file_limit(&self, share_id: ShareId) -> Result<u64> {
+        match self.load_config(share_id) {
+            Ok(config) => Ok(manifest_file_limit(config.causal)),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(MANIFEST_MAX_BYTES)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn manifest_bytes(&self, share_id: ShareId) -> Result<u64> {
@@ -483,16 +507,15 @@ impl DataPaths {
     }
 
     pub fn load_known_peers(&self, share_id: ShareId) -> Result<KnownPeers> {
-        let peers: KnownPeers =
+        let mut peers: KnownPeers =
             read_json(&self.share_known_peers(share_id), SMALL_STATE_MAX_BYTES)?;
         peers.validate()?;
+        peers.upgrade_observations();
         Ok(peers)
     }
 
     pub fn load_known_peer_ids(&self, share_id: ShareId) -> Result<Vec<EndpointId>> {
-        let peers: KnownPeers =
-            read_json(&self.share_known_peers(share_id), SMALL_STATE_MAX_BYTES)?;
-        peers.endpoint_ids()
+        self.load_known_peers(share_id)?.endpoint_ids()
     }
 
     pub fn save_known_peers(&self, share_id: ShareId, peers: &KnownPeers) -> Result<()> {
@@ -527,6 +550,14 @@ impl DataPaths {
 
     pub fn write_file_atomically(&self, path: &Path, bytes: &[u8], private: bool) -> Result<()> {
         atomic_write(path, bytes, private)
+    }
+}
+
+const fn manifest_file_limit(causal: bool) -> u64 {
+    if causal {
+        causal::PROJECTION_MAX_BYTES
+    } else {
+        MANIFEST_MAX_BYTES
     }
 }
 

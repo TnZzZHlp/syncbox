@@ -34,6 +34,19 @@ pub async fn read_json<R: AsyncRead + Unpin, T: DeserializeOwned>(
     serde_json::from_slice(&bytes).context("unable to parse sync protocol frame")
 }
 
+pub async fn read_json_with_progress<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<T> {
+    let mut bytes = Vec::new();
+    loop {
+        read_frame(reader, limit, &mut bytes).await?;
+        if !bytes.is_empty() {
+            return serde_json::from_slice(&bytes).context("unable to parse sync protocol frame");
+        }
+    }
+}
+
 async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     limit: usize,

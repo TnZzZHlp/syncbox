@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     time::Instant,
 };
 
@@ -32,16 +32,21 @@ impl PeerConnections {
         self.downloads.counter(peer)
     }
 
+    pub(super) fn connected_ids(&self) -> BTreeSet<EndpointId> {
+        self.handles
+            .values()
+            .filter_map(live_connection)
+            .map(|connection| connection.remote_id())
+            .collect()
+    }
+
     pub(super) fn snapshots(&mut self, heartbeat: bool) -> Vec<PeerConnectionSnapshot> {
         if heartbeat {
             self.downloads.sample(Instant::now());
         }
         let mut peers = BTreeMap::new();
         self.handles.retain(|_, handle| {
-            let Some(connection) = handle
-                .upgrade()
-                .filter(|conn| conn.close_reason().is_none())
-            else {
+            let Some(connection) = live_connection(handle) else {
                 return false;
             };
             let peer = connection.remote_id();
@@ -65,4 +70,10 @@ impl PeerConnections {
     pub(super) fn clear(&mut self) {
         *self = Self::default();
     }
+}
+
+fn live_connection(handle: &WeakConnectionHandle) -> Option<Connection> {
+    handle
+        .upgrade()
+        .filter(|connection| connection.close_reason().is_none())
 }

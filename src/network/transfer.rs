@@ -324,6 +324,16 @@ pub async fn send_file_chunks_from_root<W: tokio::io::AsyncWrite + Unpin>(
     send: &mut W,
 ) -> Result<()> {
     let root = share.local_root()?;
+    send_file_chunks_from(share, &root, peer_endpoint_id, files, send).await
+}
+
+pub(super) async fn send_file_chunks_from<W: tokio::io::AsyncWrite + Unpin>(
+    share: &Arc<ActiveShare>,
+    root: &Path,
+    peer_endpoint_id: EndpointId,
+    files: &[TransferFile],
+    send: &mut W,
+) -> Result<()> {
     let mut buffer = Vec::new();
     for (file_index, file) in files.iter().enumerate() {
         let file_index = u32::try_from(file_index).context("transfer file index overflow")?;
@@ -335,7 +345,7 @@ pub async fn send_file_chunks_from_root<W: tokio::io::AsyncWrite + Unpin>(
             offset = file.offset,
             "starting file upload"
         );
-        let target = safe_local_path(&root, &file.path, false)?;
+        let target = safe_local_path(root, &file.path, false)?;
         let metadata = fs::symlink_metadata(&target)
             .with_context(|| format!("unable to inspect shared file {}", target.display()))?;
         if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != file.size {
@@ -481,6 +491,25 @@ pub async fn receive_file_chunks<R: tokio::io::AsyncRead + Unpin>(
     files: &[TransferFile],
     recv: &mut R,
 ) -> Result<Vec<CompletedFile>> {
+    receive_file_chunks_inner(share, peer_endpoint_id, files, recv, true).await
+}
+
+pub(super) async fn receive_file_chunks_unverified<R: tokio::io::AsyncRead + Unpin>(
+    share: &Arc<ActiveShare>,
+    peer_endpoint_id: EndpointId,
+    files: &[TransferFile],
+    recv: &mut R,
+) -> Result<Vec<CompletedFile>> {
+    receive_file_chunks_inner(share, peer_endpoint_id, files, recv, false).await
+}
+
+async fn receive_file_chunks_inner<R: tokio::io::AsyncRead + Unpin>(
+    share: &Arc<ActiveShare>,
+    peer_endpoint_id: EndpointId,
+    files: &[TransferFile],
+    recv: &mut R,
+    verify: bool,
+) -> Result<Vec<CompletedFile>> {
     validate_transfer_file_shapes(files)?;
     if files.is_empty() {
         return Ok(Vec::new());
@@ -533,12 +562,17 @@ pub async fn receive_file_chunks<R: tokio::io::AsyncRead + Unpin>(
                 })?;
             offset += count as u64;
         }
-        destination
-            .sync_all()
-            .await
-            .with_context(|| format!("unable to flush transfer partial {}", partial.display()))?;
-        drop(destination);
-        run_blocking(|| verify_partial(&partial, file, &mut data))?;
+        if verify {
+            destination.sync_all().await.with_context(|| {
+                format!("unable to flush transfer partial {}", partial.display())
+            })?;
+            drop(destination);
+            run_blocking(|| verify_partial(&partial, file, &mut data))?;
+        } else {
+            destination.flush().await.with_context(|| {
+                format!("unable to flush transfer partial {}", partial.display())
+            })?;
+        }
         completed.push(CompletedFile {
             file: file.clone(),
             staged_path: partial,

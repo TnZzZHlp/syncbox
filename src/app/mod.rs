@@ -28,11 +28,13 @@ use crate::{
     },
 };
 
+mod conflicts;
 mod directory;
 mod maintenance;
 mod peers;
 mod status;
 
+pub use conflicts::ConflictVersion;
 pub use maintenance::MaintenanceCommand;
 pub use peers::{PeerDetails, PeersReport, SharePeers};
 pub use status::{STATUS_HEARTBEAT_STALE_MS, ShareStatus, StatusReport};
@@ -75,6 +77,23 @@ impl App {
         requested_directory: &Path,
         requested_name: Option<&str>,
     ) -> Result<InitResult> {
+        self.init_with_mode(requested_directory, requested_name, true)
+    }
+
+    pub fn init_legacy(
+        &self,
+        requested_directory: &Path,
+        requested_name: Option<&str>,
+    ) -> Result<InitResult> {
+        self.init_with_mode(requested_directory, requested_name, false)
+    }
+
+    fn init_with_mode(
+        &self,
+        requested_directory: &Path,
+        requested_name: Option<&str>,
+        causal: bool,
+    ) -> Result<InitResult> {
         let local_directory = normalize_local_directory(requested_directory)?;
         self.ensure_directory_isolated_from_data_root(&local_directory)?;
         let _registry_lock = self.paths.acquire_registry_lock()?;
@@ -110,6 +129,7 @@ impl App {
             initial_peers: vec![endpoint_id_string(&endpoint_id)],
             initial_sync_complete: true,
             managed: false,
+            causal,
         };
         let peers = KnownPeers::empty();
         let mut runtime = RuntimeStatus::stopped(now_ms);
@@ -126,10 +146,11 @@ impl App {
             &runtime,
         )?;
 
-        let ticket = ShareTicket::new(
+        let ticket = ShareTicket::with_mode(
             share_identity.share_id,
             share_identity.share_secret,
             vec![endpoint_id],
+            causal,
         )?
         .encode()?;
         Ok(InitResult {
@@ -151,6 +172,14 @@ impl App {
         let ticket = ShareTicket::parse(ticket_text)?;
         let local_directory = normalize_local_directory(requested_directory)?;
         self.ensure_directory_isolated_from_data_root(&local_directory)?;
+        if ticket.is_causal()
+            && fs::read_dir(&local_directory)?
+                .next()
+                .transpose()?
+                .is_some()
+        {
+            bail!("causal shares must be joined into an empty directory");
+        }
         let _registry_lock = self.paths.acquire_registry_lock()?;
         if self.paths.share_exists(ticket.share_id) {
             bail!(
@@ -178,7 +207,6 @@ impl App {
         initial_peer_strings.sort_unstable();
         initial_peer_strings.dedup();
         let peers = KnownPeers {
-            format_version: FORMAT_VERSION,
             peers: initial_peer_strings
                 .iter()
                 .map(|endpoint_id| PeerRecord {
@@ -187,6 +215,7 @@ impl App {
                     last_seen_at_ms: None,
                 })
                 .collect(),
+            ..KnownPeers::empty()
         };
         peers.validate()?;
         let config = ShareConfig {
@@ -201,6 +230,7 @@ impl App {
             // files that happened to be in a join target from being published prematurely.
             initial_sync_complete: false,
             managed: false,
+            causal: ticket.is_causal(),
         };
         let manifest = Manifest::empty(ticket.share_id, now_ms);
         let mut runtime = RuntimeStatus::stopped(now_ms);
@@ -311,6 +341,16 @@ impl App {
         let identity = identity::load_or_create(&self.paths)?;
         let root = config_directory(&config)?;
         self.ensure_directory_isolated_from_data_root(&root)?;
+        if config.causal {
+            let (changed, files) =
+                network::scan_causal_offline(&self.paths, share_id, identity.endpoint_id())?;
+            return Ok(ScanCommandResult {
+                share_id,
+                files,
+                tombstones: 0,
+                changed: changed > 0,
+            });
+        }
         let manifest = self.paths.load_manifest(share_id)?;
         if manifest.management_epoch.is_some() {
             bail!("checkpoint manifest requires its P2P control state");
@@ -362,8 +402,13 @@ impl App {
             .iter()
             .map(|peer| parse_endpoint_id(peer))
             .collect::<Result<Vec<_>>>()?;
-        let ticket =
-            ShareTicket::new(config.share_id, config.share_secret, initial_peers)?.encode()?;
+        let ticket = ShareTicket::with_mode(
+            config.share_id,
+            config.share_secret,
+            initial_peers,
+            config.causal,
+        )?
+        .encode()?;
         Ok(TicketResult { share_id, ticket })
     }
 
@@ -384,7 +429,10 @@ impl App {
     }
 
     fn validate_share_state(&self, share_id: ShareId) -> Result<()> {
-        self.paths.load_config(share_id)?;
+        let config = self.paths.load_config(share_id)?;
+        if config.causal {
+            self.paths.load_causal(share_id)?;
+        }
         self.paths.load_manifest(share_id)?;
         self.paths.load_clock(share_id)?;
         self.paths.load_known_peers(share_id)?;
@@ -443,7 +491,20 @@ impl App {
             let connected_peers = assessment.connected_peers(status.as_ref());
             let stored = status.unwrap_or_else(|| RuntimeStatus::stopped(now_ms));
             let last_scan_at_ms = stored.last_scan_at_ms.or(Some(manifest.scanned_at_ms));
-            let unsupported_items = unsupported_symlink_count(&manifest);
+            let (manifest_entries, manifest_bytes, unsupported_items) = if config.causal {
+                let state = self.paths.load_causal(share_id)?.state;
+                (
+                    state.version_count(),
+                    state.encoded_size()?,
+                    state.unsupported_items(),
+                )
+            } else {
+                (
+                    manifest.entry_count(),
+                    self.paths.manifest_bytes(share_id)?,
+                    unsupported_symlink_count(&manifest),
+                )
+            };
             let local_error = stored.scan_error.is_some() || unsupported_items > 0;
             let runtime = if local_error && assessment.runtime != RuntimeState::Stopped {
                 RuntimeState::Degraded
@@ -471,9 +532,9 @@ impl App {
                 health: health.as_str().to_owned(),
                 files: manifest.entries.len(),
                 tombstones: manifest.tombstones.len(),
-                manifest_entries: manifest.entry_count(),
+                manifest_entries,
                 manifest_entry_limit: MAX_MANIFEST_ENTRIES,
-                manifest_bytes: self.paths.manifest_bytes(share_id)?,
+                manifest_bytes,
                 manifest_byte_limit: MANIFEST_MAX_BYTES,
                 known_peers: peers.peers.len(),
                 connected_peers,

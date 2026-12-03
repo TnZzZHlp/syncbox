@@ -70,7 +70,7 @@ fn maintenance_accepts_the_complete_p2p_roster() {
         command
     };
     command()
-        .args(["init", shared.to_str().unwrap()])
+        .args(["init", "--legacy", shared.to_str().unwrap()])
         .assert()
         .success();
     let output = command().args(["status", "--json"]).assert().success();

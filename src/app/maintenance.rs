@@ -34,6 +34,10 @@ impl App {
         let local = identity.endpoint_id();
         let stored = self.paths.load_management(share)?;
         let mut config = self.paths.load_config(share)?;
+        ensure!(
+            !config.causal,
+            "causal shares do not use fixed maintenance rosters"
+        );
         let now = current_time_ms();
         match command {
             MaintenanceCommand::Configure { members, solo } => {

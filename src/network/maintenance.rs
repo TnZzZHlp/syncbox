@@ -34,6 +34,7 @@ const READINESS_WINDOW_MS: u64 = 5 * 60 * 1000;
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum SessionMode {
     Unmanaged,
+    Causal { version: u16 },
     Mesh { group: ShareId, round: usize },
 }
 

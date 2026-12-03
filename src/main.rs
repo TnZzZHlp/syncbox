@@ -25,6 +25,11 @@ enum Command {
         directory: PathBuf,
         #[arg(long)]
         name: Option<String>,
+        #[arg(
+            long,
+            help = "Use the legacy protocol and optional fixed maintenance roster"
+        )]
+        legacy: bool,
     },
     /// Register a local directory using a `ShareTicket`.
     Join {
@@ -50,6 +55,26 @@ enum Command {
         share_id: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    #[command(about = "List retained conflict versions as JSON")]
+    Conflicts { share_id: String },
+    #[command(about = "Resolve one conflict while synchronization is stopped")]
+    Resolve {
+        share_id: String,
+        path: String,
+        #[arg(
+            long,
+            conflicts_with = "delete",
+            help = "Keep this version ID instead of the displayed version"
+        )]
+        keep: Option<String>,
+        #[arg(long, help = "Discard all observed versions of this path")]
+        delete: bool,
+    },
+    #[command(about = "Add a peer by endpoint ID while synchronization is stopped")]
+    AddPeer {
+        share_id: String,
+        endpoint_id: String,
     },
     /// Print this device's global Iroh Endpoint ID.
     Id,
@@ -99,8 +124,16 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     let app = App::discover()?;
     match cli.command {
-        Command::Init { directory, name } => {
-            let result = app.init(&directory, name.as_deref())?;
+        Command::Init {
+            directory,
+            name,
+            legacy,
+        } => {
+            let result = if legacy {
+                app.init_legacy(&directory, name.as_deref())?
+            } else {
+                app.init(&directory, name.as_deref())?
+            };
             println!("Shared directory registered");
             println!();
             println!("Name: {}", result.name);
@@ -162,6 +195,25 @@ fn run() -> Result<()> {
             } else {
                 print!("{}", report.human_text());
             }
+        }
+        Command::Conflicts { share_id } => {
+            println!("{}", serde_json::to_string(&app.conflicts(&share_id)?)?);
+        }
+        Command::Resolve {
+            share_id,
+            path,
+            keep,
+            delete,
+        } => {
+            app.resolve_conflict(&share_id, &path, keep.as_deref(), delete)?;
+            println!("Conflict resolved");
+        }
+        Command::AddPeer {
+            share_id,
+            endpoint_id,
+        } => {
+            app.add_peer(&share_id, &endpoint_id)?;
+            println!("Peer queued for synchronization");
         }
         Command::Id => {
             println!("{}", app.device_id()?);

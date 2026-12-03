@@ -42,6 +42,48 @@ fn peers_reports_stored_initial_and_discovered_peers() {
 }
 
 #[test]
+fn manual_peer_addition_displaces_only_the_oldest_unobserved_candidate() {
+    use crate::types::MAX_KNOWN_PEERS;
+
+    let temporary = TempDir::new().unwrap();
+    let app = App::with_paths(DataPaths::from_root(temporary.path().join("data")));
+    let share = app
+        .init(&temporary.path().join("workspace"), None)
+        .unwrap()
+        .share_id;
+    let now = current_time_ms();
+    let seen = iroh::SecretKey::generate().public();
+    let oldest = iroh::SecretKey::generate().public().to_string();
+    let manual = iroh::SecretKey::generate().public().to_string();
+    let hints: Vec<_> = (2..MAX_KNOWN_PEERS)
+        .map(|_| iroh::SecretKey::generate().public().to_string())
+        .collect();
+    let mut known = app.paths().load_known_peers(share).unwrap();
+    known.add_or_touch(&seen, now - 2);
+    assert!(known.add_candidates([oldest.as_str()], now - 1));
+    assert!(known.add_candidates(hints.iter().map(String::as_str), now));
+    assert!(!known.add_candidates([manual.as_str()], now));
+    app.paths().save_known_peers(share, &known).unwrap();
+
+    app.add_peer(&share.to_string(), &manual).unwrap();
+    let known = app.paths().load_known_peers(share).unwrap();
+    assert_eq!(known.peers.len(), MAX_KNOWN_PEERS);
+    assert!(
+        known
+            .peers
+            .iter()
+            .any(|peer| peer.endpoint_id == manual && peer.last_seen_at_ms.is_none())
+    );
+    assert!(
+        known
+            .peers
+            .iter()
+            .any(|peer| peer.endpoint_id == seen.to_string())
+    );
+    assert!(!known.peers.iter().any(|peer| peer.endpoint_id == oldest));
+}
+
+#[test]
 fn peers_displays_connections_only_for_an_active_runtime() {
     use crate::types::{PeerConnectionSnapshot, PeerTransport};
     let temporary = TempDir::new().unwrap();

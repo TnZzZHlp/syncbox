@@ -60,12 +60,14 @@ use crate::{
 };
 
 mod auth;
+mod causal;
 mod connection_cache;
 mod download_rates;
 mod lifecycle;
 mod local;
 #[cfg(unix)]
 mod maintenance;
+mod peer_directory;
 mod peer_sessions;
 mod scheduling;
 mod state;
@@ -87,6 +89,7 @@ fn config() -> (ShareConfig, EndpointId, EndpointId) {
             initial_peers: vec![server.to_string()],
             initial_sync_complete: true,
             managed: false,
+            causal: false,
         },
         client,
         server,
@@ -106,6 +109,7 @@ fn active_share(root: &Path, manifest: Manifest, endpoint: EndpointId) -> Arc<Ac
         initial_peers: Vec::new(),
         initial_sync_complete: true,
         managed: false,
+        causal: false,
     };
     paths
         .create_share_state(
@@ -122,6 +126,8 @@ fn active_share(root: &Path, manifest: Manifest, endpoint: EndpointId) -> Arc<Ac
         config: Arc::new(RwLock::new(config)),
         receive_lock: Arc::new(Mutex::new(())),
         operation_lock: Arc::new(Mutex::new(())),
+        causal_object_gate: Arc::new(tokio::sync::RwLock::new(())),
+        causal_objects_dirty: Arc::new(AtomicBool::new(true)),
         managed: false,
         control_key: None,
         management_gate: Arc::new(Mutex::new(())),

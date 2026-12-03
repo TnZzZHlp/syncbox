@@ -72,7 +72,7 @@ async fn shutdown_interrupts_a_peer_wait_without_abandoning_the_cycle() {
     let share_id = ShareId([65; 32]);
     let share = active_share(&root, Manifest::empty(share_id, 0), client.id());
     let mut peers = KnownPeers::empty();
-    peers.add_or_touch(&server.id(), 0);
+    peers.add_or_touch(&server.id(), crate::manifest::current_time_ms());
     share.paths.save_known_peers(share_id, &peers).unwrap();
     let registry = ShareRegistry {
         shares: Arc::new(HashMap::from([(share_id, share)])),
@@ -164,7 +164,7 @@ async fn a_slow_peer_does_not_block_another_shares_next_scan() {
     let slow = active_share(&slow_root, Manifest::empty(slow_id, 0), client.id());
     let fast = active_share(&fast_root, Manifest::empty(fast_id, 0), client.id());
     let mut peers = KnownPeers::empty();
-    peers.add_or_touch(&server.id(), 0);
+    peers.add_or_touch(&server.id(), crate::manifest::current_time_ms());
     slow.paths.save_known_peers(slow_id, &peers).unwrap();
     let registry = ShareRegistry {
         shares: Arc::new(HashMap::from([

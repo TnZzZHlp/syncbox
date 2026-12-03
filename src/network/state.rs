@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{
         Arc, RwLock,
@@ -17,7 +17,7 @@ use crate::{
     manifest::{Manifest, current_time_ms, scan_manifest_cached_after_validation},
     runtime::RuntimeStatusCache,
     storage::DataPaths,
-    types::{RuntimeState, RuntimeStatus, ShareConfig, ShareId, SyncHealth, parse_endpoint_id},
+    types::{RuntimeState, RuntimeStatus, ShareConfig, ShareId, SyncHealth},
 };
 
 use super::{
@@ -37,6 +37,8 @@ pub struct ActiveShare {
     pub(crate) config: Arc<RwLock<ShareConfig>>,
     pub(crate) receive_lock: Arc<Mutex<()>>,
     pub(crate) operation_lock: Arc<Mutex<()>>,
+    pub(super) causal_object_gate: Arc<tokio::sync::RwLock<()>>,
+    pub(super) causal_objects_dirty: Arc<AtomicBool>,
     pub(crate) managed: bool,
     pub(crate) control_key: Option<iroh::SecretKey>,
     pub(crate) management_gate: Arc<Mutex<()>>,
@@ -74,6 +76,13 @@ impl ManifestSnapshot {
 }
 
 impl ActiveShare {
+    pub(super) fn connected_peer_ids(&self) -> Result<BTreeSet<EndpointId>> {
+        self.runtime
+            .lock()
+            .map_err(|_| anyhow!("runtime status lock was poisoned"))
+            .map(|runtime| runtime.peers.connected_ids())
+    }
+
     pub(super) fn download_counter(&self, peer: EndpointId) -> Option<DownloadCounter> {
         self.runtime
             .lock()
@@ -228,45 +237,6 @@ fn scan_and_persist(share: &Arc<ActiveShare>, config: &ShareConfig) -> Result<()
         }
     })?;
     Ok(())
-}
-
-pub fn merge_remote_peers<'a, I>(
-    share: &Arc<ActiveShare>,
-    peers: I,
-    authenticated_peer: Option<EndpointId>,
-) -> Result<()>
-where
-    I: IntoIterator<Item = &'a String>,
-{
-    let mut known = share.paths.load_known_peers(share.share_id)?;
-    let mut endpoint_ids = Vec::new();
-    for peer in peers {
-        let endpoint_id = parse_endpoint_id(peer)?;
-        if endpoint_id != share.local_endpoint_id {
-            endpoint_ids.push(endpoint_id);
-        }
-    }
-    if let Some(peer) = authenticated_peer.filter(|peer| *peer != share.local_endpoint_id) {
-        endpoint_ids.push(peer);
-    }
-    known.merge_endpoint_ids(endpoint_ids, current_time_ms());
-    share.paths.save_known_peers(share.share_id, &known)
-}
-
-pub fn known_peer_strings(share: &Arc<ActiveShare>, remote: &EndpointId) -> Result<Vec<String>> {
-    let peers = share.paths.load_known_peers(share.share_id)?;
-    let local_id = share.local_endpoint_id.to_string();
-    let remote_id = remote.to_string();
-    let mut values = peers
-        .peers
-        .into_iter()
-        .filter(|peer| peer.endpoint_id != local_id && peer.endpoint_id != remote_id)
-        .map(|peer| peer.endpoint_id)
-        .collect::<Vec<_>>();
-    values.sort_unstable();
-    values.dedup();
-    values.truncate(256);
-    Ok(values)
 }
 
 pub fn update_runtime(

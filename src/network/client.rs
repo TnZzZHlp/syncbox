@@ -7,6 +7,7 @@ use tokio::{io::AsyncWriteExt as _, time::timeout};
 use tracing::info;
 
 use crate::{
+    frame,
     manifest::{Manifest, current_time_ms},
     types::PROTOCOL_VERSION,
 };
@@ -14,14 +15,13 @@ use crate::{
 use super::{
     HANDSHAKE_TIMEOUT,
     auth::{make_client_hello, read_server_hello, validate_server_hello},
+    causal::{self, Role},
     io::{IO_IDLE_TIMEOUT, ProgressIo},
-    maintenance::start_client_session,
+    maintenance::{SessionMode, start_client_session},
+    peer_directory::{advertised_peers, merge_peer_hints_locked, observe_authenticated_peer},
     run_blocking,
     scheduling::PeerSyncOutcome,
-    state::{
-        ActiveShare, known_peer_strings, merge_remote_peers, record_peer_connection, scan_and_save,
-        update_runtime,
-    },
+    state::{ActiveShare, scan_and_save, update_runtime},
     transfer::{
         FileReuse, apply_validated_remote_staged_transfer, make_transfer_request,
         receive_download_chunks, send_upload_chunks,
@@ -76,8 +76,24 @@ pub async fn sync_with_peer(
         &expected_peer,
         nonce,
     )?;
+    if config.causal {
+        frame::write_json(
+            &mut send,
+            &SessionMode::Causal {
+                version: causal::VERSION,
+            },
+            1024,
+        )
+        .await?;
+        let result =
+            causal::synchronize(share, &connection, &mut send, &mut recv, Role::Client).await?;
+        send.inner_mut()
+            .finish()
+            .context("unable to finish causal synchronization")?;
+        return Ok(result);
+    }
     let ready = start_client_session(share, expected_peer, &mut send, &mut recv).await?;
-    record_peer_connection(share, &connection)?;
+    observe_authenticated_peer(share, &connection).await?;
     if !ready {
         send.inner_mut()
             .finish()
@@ -101,7 +117,7 @@ pub async fn sync_with_peer(
         Some(snapshot) => snapshot.digest,
         None => Manifest::empty(share.share_id, current_time_ms()).sync_digest(share.share_id)?,
     };
-    let known_peers = known_peer_strings(share, &expected_peer)?;
+    let known_peers = advertised_peers(share, expected_peer)?;
     write_json_frame(
         &mut send,
         &SyncRequest {
@@ -117,7 +133,7 @@ pub async fn sync_with_peer(
 
     {
         let _operation_lock = share.operation_lock.lock().await;
-        merge_remote_peers(share, response.known_peers.iter(), Some(expected_peer))?;
+        merge_peer_hints_locked(share, &response.known_peers)?;
     }
     if response.manifest_digest == outbound_digest {
         if !config.initial_sync_complete {

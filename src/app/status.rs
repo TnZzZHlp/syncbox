@@ -133,6 +133,9 @@ pub fn format_human_share_status(details: &StatusDetails) -> String {
             display_optional(status.last_error.as_deref())
         ),
     ];
+    if crate::maintenance::capacity_warning(status.manifest_entries, status.manifest_bytes) {
+        lines.push("Manifest is approaching its capacity limit".to_owned());
+    }
     if let Some(state) = details.last_recorded_state {
         lines.push(format!("Last recorded state: {state}"));
     }

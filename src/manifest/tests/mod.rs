@@ -9,6 +9,7 @@ use crate::types::{ClockState, HlcTimestamp, ShareId};
 
 use super::*;
 
+mod causal;
 mod model;
 mod path;
 mod scan;

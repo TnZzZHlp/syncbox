@@ -17,6 +17,7 @@ use crate::types::{RuntimeState, SyncHealth};
 use super::{
     client::sync_with_peer,
     maintenance::outbound_members,
+    peer_directory::current_known_peers,
     scheduling::{MAX_CONCURRENT_PEERS, SyncOutcome, select_due_peers, summarize_peer_outcomes},
     state::{ActiveShare, WINDOWS_SYMLINK_ERROR, unsupported_symlink_count, update_runtime},
 };
@@ -148,10 +149,11 @@ async fn due_peers(
     share: &Arc<ActiveShare>,
     active: &HashSet<EndpointId>,
 ) -> Result<Vec<EndpointId>> {
+    let known = current_known_peers(share).await?;
     let mut peers = if share.managed {
         outbound_members(share)?
     } else {
-        share.paths.load_known_peer_ids(share.share_id)?
+        known.endpoint_ids()?
     };
     peers.retain(|peer| *peer != share.local_endpoint_id);
     let generation = share.manifest_generation.load(Ordering::Relaxed);

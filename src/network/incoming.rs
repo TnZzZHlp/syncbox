@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use iroh::endpoint::{Connection, RecvStream as RawRecvStream, SendStream as RawSendStream};
 use rand::RngExt as _;
 use tokio::{io::AsyncWriteExt as _, sync::Semaphore, time::timeout};
@@ -17,15 +17,14 @@ use crate::types::{PROTOCOL_VERSION, RuntimeState, SyncHealth};
 use super::{
     HANDSHAKE_TIMEOUT,
     auth::{make_server_hello, read_client_hello, validate_client_hello},
+    causal::{self, Role},
     io::{IO_IDLE_TIMEOUT, ProgressIo},
     lifecycle::drain_incoming_handlers,
-    maintenance::{read_mode, start_server_session},
+    maintenance::{SessionMode, read_mode, start_server_session},
+    peer_directory::{advertised_peers, merge_peer_hints_locked, observe_authenticated_peer},
     registry::ShareRegistry,
     run_blocking,
-    state::{
-        WINDOWS_SYMLINK_ERROR, known_peer_strings, merge_remote_peers, record_peer_connection,
-        unsupported_symlink_count, update_runtime,
-    },
+    state::{WINDOWS_SYMLINK_ERROR, unsupported_symlink_count, update_runtime},
     transfer::{
         FileReuse, apply_validated_remote_staged_transfer, build_transfer_files,
         make_transfer_ready, receive_upload_chunks, send_file_chunks_from_root,
@@ -143,13 +142,30 @@ async fn handle_sync_stream(
         .context("unable to send sync authentication")?;
 
     let mode = read_mode(&mut recv).await?;
+    if config.causal {
+        ensure!(
+            matches!(
+                mode,
+                SessionMode::Causal {
+                    version: causal::VERSION
+                }
+            ),
+            "share requires the causal synchronization protocol"
+        );
+        causal::synchronize(&share, connection, &mut send, &mut recv, Role::Server).await?;
+        send.inner_mut()
+            .finish()
+            .context("unable to finish causal synchronization")?;
+        let _ = timeout(Duration::from_secs(5), send.inner_mut().stopped()).await;
+        return Ok(());
+    }
     let _management = if share.managed {
         Some(share.management_gate.lock().await)
     } else {
         None
     };
     let ready = start_server_session(&share, peer_endpoint_id, mode, &mut send, &mut recv).await?;
-    record_peer_connection(&share, connection)?;
+    observe_authenticated_peer(&share, connection).await?;
     if !ready {
         send.inner_mut()
             .finish()
@@ -161,9 +177,9 @@ async fn handle_sync_stream(
     validate_sync_request(&request, share.share_id)?;
     let (local_manifest, known_peers) = {
         let _operation_lock = share.operation_lock.lock().await;
-        merge_remote_peers(&share, request.known_peers.iter(), Some(peer_endpoint_id))?;
+        merge_peer_hints_locked(&share, &request.known_peers)?;
         let local_snapshot = share.manifest_snapshot()?;
-        let known_peers = known_peer_strings(&share, &peer_endpoint_id)?;
+        let known_peers = advertised_peers(&share, peer_endpoint_id)?;
         (local_snapshot, known_peers)
     };
     let local_digest = local_manifest.digest;

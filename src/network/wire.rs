@@ -9,7 +9,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     frame,
     manifest::{Manifest, validate_manifest_path},
-    types::{PROTOCOL_VERSION, ShareId, parse_endpoint_id},
+    types::{MAX_KNOWN_PEERS, PROTOCOL_VERSION, ShareId, parse_endpoint_id},
 };
 
 use super::{
@@ -300,7 +300,7 @@ pub fn validate_sha256(value: &str) -> Result<()> {
 }
 
 pub fn validate_wire_peers(peers: &[String]) -> Result<()> {
-    if peers.len() > 256 {
+    if peers.len() > MAX_KNOWN_PEERS {
         bail!("network peer list is too large");
     }
     let mut unique = HashSet::new();

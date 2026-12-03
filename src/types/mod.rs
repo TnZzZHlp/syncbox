@@ -7,12 +7,16 @@ use rand::RngExt as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 const MIN_BINARY_SEARCH_PEERS: usize = 64;
+const KNOWN_PEERS_FORMAT_VERSION: u16 = 2;
+pub(crate) const MAX_KNOWN_PEERS: usize = 256;
+const PEER_EXPIRY_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 pub const FORMAT_VERSION: u16 = 1;
 pub const PROTOCOL_VERSION: u16 = 9;
 /// `ShareTickets` only carry credentials and peer addresses. Their version remains stable across
 /// wire-protocol upgrades so an existing ticket can still be used after both peers upgrade.
 pub const TICKET_PROTOCOL_VERSION: u16 = 1;
+pub(crate) const CAUSAL_TICKET_VERSION: u16 = 2;
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct ShareId(pub [u8; 32]);
@@ -198,6 +202,8 @@ pub struct ShareConfig {
     pub initial_sync_complete: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub causal: bool,
 }
 
 impl ShareConfig {
@@ -210,6 +216,9 @@ impl ShareConfig {
         }
         if self.share_id != expected_share_id {
             bail!("share config ID does not match its directory");
+        }
+        if self.managed && self.causal {
+            bail!("causal shares do not use fixed maintenance rosters");
         }
         validate_share_name(&self.name)?;
         if self.local_directory.is_empty() {
@@ -249,8 +258,19 @@ pub struct KnownPeers {
 impl KnownPeers {
     pub const fn empty() -> Self {
         Self {
-            format_version: FORMAT_VERSION,
+            format_version: KNOWN_PEERS_FORMAT_VERSION,
             peers: Vec::new(),
+        }
+    }
+
+    pub(crate) fn upgrade_observations(&mut self) {
+        if self.format_version == FORMAT_VERSION {
+            for peer in &mut self.peers {
+                if let Some(seen) = peer.last_seen_at_ms.take() {
+                    peer.added_at_ms = peer.added_at_ms.max(seen);
+                }
+            }
+            self.format_version = KNOWN_PEERS_FORMAT_VERSION;
         }
     }
 
@@ -259,13 +279,16 @@ impl KnownPeers {
     }
 
     fn visit_endpoint_ids(&self, mut visit: impl FnMut(EndpointId)) -> Result<()> {
-        if self.format_version != FORMAT_VERSION {
+        if !matches!(
+            self.format_version,
+            FORMAT_VERSION | KNOWN_PEERS_FORMAT_VERSION
+        ) {
             bail!(
                 "unsupported known peers format version {}",
                 self.format_version
             );
         }
-        if self.peers.len() > 256 {
+        if self.peers.len() > MAX_KNOWN_PEERS {
             bail!("known peers list exceeds its maximum size");
         }
         let mut seen = BTreeSet::new();
@@ -281,7 +304,7 @@ impl KnownPeers {
     }
 
     pub fn endpoint_ids(&self) -> Result<Vec<EndpointId>> {
-        let mut endpoint_ids = Vec::with_capacity(self.peers.len().min(256));
+        let mut endpoint_ids = Vec::with_capacity(self.peers.len().min(MAX_KNOWN_PEERS));
         self.visit_endpoint_ids(|endpoint_id| endpoint_ids.push(endpoint_id))?;
         Ok(endpoint_ids)
     }
@@ -323,6 +346,61 @@ impl KnownPeers {
         true
     }
 
+    pub(crate) fn add_candidates<'a>(
+        &mut self,
+        endpoint_ids: impl IntoIterator<Item = &'a str>,
+        now_ms: u64,
+    ) -> bool {
+        let before = self.peers.len();
+        for endpoint_id in endpoint_ids {
+            if self.peers.len() == MAX_KNOWN_PEERS {
+                break;
+            }
+            if !self
+                .peers
+                .iter()
+                .any(|peer| peer.endpoint_id == endpoint_id)
+            {
+                self.peers.push(PeerRecord {
+                    endpoint_id: endpoint_id.to_owned(),
+                    added_at_ms: now_ms,
+                    last_seen_at_ms: None,
+                });
+            }
+        }
+        if self.peers.len() == before {
+            return false;
+        }
+        self.peers
+            .sort_unstable_by(|left, right| left.endpoint_id.cmp(&right.endpoint_id));
+        true
+    }
+
+    pub(crate) fn add_manual_candidate(&mut self, endpoint_id: &str, now_ms: u64) -> bool {
+        if self
+            .peers
+            .iter()
+            .any(|peer| peer.endpoint_id == endpoint_id)
+        {
+            return true;
+        }
+        if self.peers.len() == MAX_KNOWN_PEERS {
+            let Some((index, _)) = self
+                .peers
+                .iter()
+                .enumerate()
+                .filter(|(_, peer)| peer.last_seen_at_ms.is_none())
+                .min_by(|(_, a), (_, b)| {
+                    (a.added_at_ms, &a.endpoint_id).cmp(&(b.added_at_ms, &b.endpoint_id))
+                })
+            else {
+                return false;
+            };
+            self.peers.remove(index);
+        }
+        self.add_candidates([endpoint_id], now_ms)
+    }
+
     pub fn merge_endpoint_ids<I>(&mut self, endpoint_ids: I, now_ms: u64)
     where
         I: IntoIterator<Item = EndpointId>,
@@ -358,6 +436,10 @@ pub struct PeerRecord {
 }
 
 impl PeerRecord {
+    pub(crate) fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_seen_at_ms.unwrap_or(self.added_at_ms)) > PEER_EXPIRY_MS
+    }
+
     pub fn validate(&self) -> Result<()> {
         parse_endpoint_id(&self.endpoint_id)
             .context("known peers contains an invalid endpoint ID")?;

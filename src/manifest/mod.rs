@@ -19,11 +19,13 @@ pub const MANIFEST_FORMAT_VERSION: u16 = 3;
 pub(crate) const PREVIOUS_MANIFEST_FORMAT_VERSION: u16 = 2;
 pub(crate) const LEGACY_MANIFEST_FORMAT_VERSION: u16 = 1;
 
+pub(crate) mod causal;
 mod merge;
 mod model;
 mod path;
 mod scan;
 
+pub(crate) use path::relative_manifest_path;
 pub(crate) use scan::scan_manifest_cached_after_validation;
 
 #[cfg(test)]

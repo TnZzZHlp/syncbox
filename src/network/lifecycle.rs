@@ -295,7 +295,7 @@ pub async fn scan_active_share(share: &Arc<ActiveShare>) -> Result<bool> {
 
 pub(super) async fn scan_active_share_locked(share: &Arc<ActiveShare>) -> Result<bool> {
     let config = share.config()?;
-    if config.initial_sync_complete {
+    if config.initial_sync_complete || config.causal {
         let due = scan_due(
             *share.last_scan.lock().await,
             Instant::now(),
@@ -307,7 +307,14 @@ pub(super) async fn scan_active_share_locked(share: &Arc<ActiveShare>) -> Result
             // Keep the operation lock held while blocking work runs; a detached blocking task
             // could outlive a cancelled synchronization cycle during shutdown.
             let _operation_lock = share.operation_lock.lock().await;
-            if let Err(error) = run_blocking(|| scan_and_save(share, &config)) {
+            let result = run_blocking(|| {
+                if config.causal {
+                    super::causal::scan_locked(share).map(drop)
+                } else {
+                    scan_and_save(share, &config)
+                }
+            });
+            if let Err(error) = result {
                 share.scan_dirty.store(true, Ordering::Release);
                 return Err(error);
             }

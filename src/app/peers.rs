@@ -1,11 +1,11 @@
 use std::{collections::BTreeMap, fmt::Write as _};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, ensure};
 use serde::Serialize;
 
 use crate::{
     manifest::current_time_ms,
-    types::{PeerTransport, RuntimeState, ShareId},
+    types::{PeerTransport, RuntimeState, ShareId, parse_endpoint_id},
 };
 
 use super::{
@@ -44,6 +44,33 @@ pub struct PeersReport {
 }
 
 impl App {
+    pub fn add_peer(&self, selector: &str, endpoint_id: &str) -> Result<()> {
+        let endpoint = parse_endpoint_id(endpoint_id)?.to_string();
+        let _registry_lock = self.paths.acquire_registry_lock()?;
+        let share = self.resolve_share_selector(selector)?;
+        let _share_lock = self
+            .paths
+            .try_acquire_share_lock(share)?
+            .ok_or_else(|| anyhow!("stop synchronization for this share before adding a peer"))?;
+        let config = self.paths.load_config(share)?;
+        ensure!(
+            !config.managed,
+            "this share uses a fixed maintenance roster"
+        );
+        ensure!(
+            endpoint != self.inspection_endpoint_id(&[share])?,
+            "cannot add the local device as a peer"
+        );
+        let mut known = self.paths.load_known_peers(share)?;
+        let now = current_time_ms();
+        known.peers.retain(|peer| !peer.is_expired(now));
+        ensure!(
+            known.add_manual_candidate(&endpoint, now),
+            "the known peers list is full"
+        );
+        self.paths.save_known_peers(share, &known)
+    }
+
     pub fn peers(&self, selector: Option<&str>) -> Result<PeersReport> {
         let share_ids = self.inspection_share_ids(selector)?;
         let endpoint_id = self.inspection_endpoint_id(&share_ids)?;

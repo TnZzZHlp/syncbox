@@ -187,12 +187,12 @@ pub(super) const fn set_file_permissions(_file: &File, _private: bool) -> Result
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(temporary: &Path, target: &Path) -> std::io::Result<()> {
+pub(super) fn atomic_replace(temporary: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(temporary, target)
 }
 
 #[cfg(windows)]
-fn atomic_replace(temporary: &Path, target: &Path) -> std::io::Result<()> {
+pub(super) fn atomic_replace(temporary: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,

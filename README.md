@@ -39,11 +39,16 @@ Syncbox is a Rust command-line application for synchronizing multiple independen
 
 ## Upgrades
 
-Protocol version 9 is incompatible with earlier protocol versions. Stop the services, upgrade
-all peers in a share, then restart them. Ordinary shares remain peer to peer and do not reclaim
-tombstones until a P2P roster is explicitly configured. A v1.5.0 owner-mode share does not start
-on v1.5.1: migrate a verified copy to a new share ID, then synchronize the new members before
-enabling reclamation. Do not downgrade a share after reclaiming tombstones.
+New shares use causal synchronization and version 2 tickets with the same `syncbox1:` prefix.
+Upgrade every device before joining a new share. Existing shares keep their original protocol;
+causal and legacy sessions cannot exchange manifests. Legacy protocol version 9 remains incompatible
+with earlier wire versions. `syncbox init --legacy` is available for fixed-roster shares.
+
+To migrate a legacy share, stop every device, set aside any unsynchronized changes, and verify one
+copy of the shared files. Run `syncbox init` on that copy in a separate directory to create a new
+Share ID. Join other devices into empty directories using the new ticket. Review and import any
+changes set aside earlier. Do not restore old manifests or copy private replica state into a new
+share. Keep the old directories until the migration has been verified.
 
 ## Quick start
 
@@ -53,7 +58,7 @@ Register a directory on the first device:
 syncbox init /path/to/shared-directory
 ```
 
-Give the printed ShareTicket to another trusted device and join it there:
+Give the printed ShareTicket to another trusted device and join it there using an empty directory:
 
 ```text
 syncbox join 'syncbox1:...' /path/to/shared-directory
@@ -73,6 +78,9 @@ syncbox id
 syncbox status
 syncbox status --json
 syncbox peers [SHARE_ID] [--json]
+syncbox add-peer SHARE_ID ENDPOINT_ID
+syncbox conflicts SHARE_ID
+syncbox resolve SHARE_ID PATH [--keep VERSION | --delete]
 syncbox scan SHARE_ID
 syncbox ticket SHARE_ID
 syncbox remove SHARE_ID
@@ -89,13 +97,36 @@ is stopped or its heartbeat is stale, the connected count is zero and known peer
 `connected: false` with `null` transport and address. Each connected peer's download speed averages
 file payload received on this share over the latest heartbeat interval (normally two seconds).
 In JSON, `download_bytes_per_second` is zero for an idle peer and `null` when unavailable.
-Last-seen timestamps are stored observations, not live reachability checks.
+Only currently authenticated and connected peers are advertised. An introduction does not update
+`last_seen`, and the local runtime drops peers it has not seen for more than 30 days. An expired peer
+can return through an introduction or an authenticated inbound connection. If two devices have both
+forgotten each other, stop synchronization and use `syncbox add-peer SHARE_ID ENDPOINT_ID` on one of
+them, then restart it. An endpoint ID can be obtained with `syncbox id`.
 
 `syncbox ticket` reprints an existing share credential. A ShareTicket is a bearer credential: anyone who obtains the complete ticket can join that share. Do not put tickets in logs or public issue reports.
 
 `syncbox remove` unregisters the share only on the current device and leaves its local directory and files unchanged. Stop any running Syncbox service first. Removing a share does not revoke existing ShareTickets or affect other devices, and the share can be joined again later with a valid ticket.
 
-## Automatic P2P reclamation
+## Causal synchronization
+
+New shares need no maintenance roster. Deletion removes versions the deleting device has already
+seen, and the causal summary prevents those versions from returning. A genuine offline edit creates
+a different version and is retained. When multiple versions survive, a deterministic choice is
+shown in the shared directory. `syncbox conflicts SHARE_ID` lists the other versions and their local
+recovery copies. Copy recovery files rather than editing the private content store. Stop
+synchronization before running `syncbox resolve`; by default it keeps the displayed version.
+`--keep VERSION` selects a listed version; `--delete` discards the observed versions of that path.
+A child blocked by a missing or conflicting parent remains available as a conflict.
+
+Causal summaries and live content objects are stored privately under the share's data directory.
+The content store can use additional disk space roughly equal to the current files and retained
+conflicts. Do not roll back or copy private replica state between devices. If that state is lost,
+rejoin into an empty directory and review local unsynchronized files before importing anything.
+Forgetting a peer does not remove its writer history. Causal state is limited to 150,000 live
+versions, 64 MiB of encoded metadata, and 4,096 historical writers; exceeding a limit stops the
+operation rather than discarding causal evidence.
+
+## Legacy fixed-roster reclamation
 
 Every member synchronizes directly with the other members. There is no owner or designated
 coordinator. First finish ordinary synchronization on every device. Stop synchronization, give

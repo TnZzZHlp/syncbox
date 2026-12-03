@@ -28,6 +28,7 @@ use crate::{
 
 mod auth;
 mod batch;
+mod causal;
 mod client;
 mod connection_cache;
 mod connectivity;
@@ -40,6 +41,7 @@ mod lifecycle;
 mod local;
 mod maintenance;
 mod peer_connections;
+mod peer_directory;
 mod peer_sessions;
 mod registry;
 mod scheduling;
@@ -50,6 +52,7 @@ mod wire;
 mod workers;
 
 pub use registry::{InitialSyncStatus, attempt_initial_sync};
+pub(crate) use registry::{resolve_causal_offline, scan_causal_offline};
 
 use connectivity::spawn_connectivity_monitor;
 use lifecycle::{run_cycles, spawn_accept_loop, spawn_pool_maintenance, start_watchers};

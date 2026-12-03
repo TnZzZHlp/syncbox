@@ -13,11 +13,13 @@ use tracing::{info, warn};
 
 use crate::{
     identity::{self, DeviceIdentity},
+    manifest::causal::Resolution,
     storage::DataPaths,
     types::{RuntimeState, ShareId, SyncHealth},
 };
 
 use super::{
+    causal,
     lifecycle::heartbeat_loop,
     peer_sessions::sync_known_peers,
     scheduling::initial_sync_status,
@@ -153,6 +155,13 @@ pub fn load_registry(
     for share_id in share_ids {
         let config = paths.load_config(*share_id)?;
         let management = paths.load_management(*share_id)?;
+        if config.causal {
+            anyhow::ensure!(
+                management.is_none(),
+                "causal shares do not use fixed maintenance rosters"
+            );
+            paths.load_causal(*share_id)?;
+        }
         let control_key = if let Some(control) = &management {
             anyhow::ensure!(
                 config.initial_sync_complete && control.seed.contains(&endpoint_id.to_string()),
@@ -182,6 +191,8 @@ pub fn load_registry(
                 config: Arc::new(RwLock::new(config)),
                 receive_lock: Arc::new(Mutex::new(())),
                 operation_lock: Arc::new(Mutex::new(())),
+                causal_object_gate: Arc::new(tokio::sync::RwLock::new(())),
+                causal_objects_dirty: Arc::new(AtomicBool::new(true)),
                 managed: management.is_some(),
                 control_key,
                 management_gate: Arc::new(Mutex::new(())),
@@ -201,4 +212,31 @@ pub fn load_registry(
     Ok(ShareRegistry {
         shares: Arc::new(shares),
     })
+}
+
+pub fn resolve_causal_offline(
+    paths: &DataPaths,
+    share_id: ShareId,
+    endpoint: EndpointId,
+    path: &str,
+    how: Resolution,
+) -> Result<()> {
+    let registry = load_registry(paths, endpoint, &[share_id])?;
+    let share = registry
+        .get(share_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown share"))?;
+    causal::resolve(&share, path, how)
+}
+
+pub fn scan_causal_offline(
+    paths: &DataPaths,
+    share_id: ShareId,
+    endpoint: EndpointId,
+) -> Result<(usize, usize)> {
+    let registry = load_registry(paths, endpoint, &[share_id])?;
+    let share = registry
+        .get(share_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown share"))?;
+    let changed = causal::scan_locked(&share)?;
+    Ok((changed, share.manifest_snapshot()?.manifest.entries.len()))
 }

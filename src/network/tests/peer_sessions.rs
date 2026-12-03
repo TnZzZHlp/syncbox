@@ -68,8 +68,9 @@ async fn a_slow_peer_does_not_block_the_same_shares_next_peer_exchange() {
     let share = active_share(&client_root, Manifest::empty(share_id, 0), client.id());
     let remote = active_share(&fast_root, Manifest::empty(share_id, 0), fast_server.id());
     let mut peers = KnownPeers::empty();
-    peers.add_or_touch(&slow_server.id(), 0);
-    peers.add_or_touch(&fast_server.id(), 0);
+    let now = crate::manifest::current_time_ms();
+    peers.add_or_touch(&slow_server.id(), now);
+    peers.add_or_touch(&fast_server.id(), now);
     share.paths.save_known_peers(share_id, &peers).unwrap();
     let registry = ShareRegistry {
         shares: Arc::new(HashMap::from([(share_id, share)])),
