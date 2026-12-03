@@ -12,10 +12,12 @@ use crate::{
     types::{PROTOCOL_VERSION, ShareId, parse_endpoint_id},
 };
 
-use super::io::{RecvStream, SendStream};
+use super::{
+    batch::{MAX_TRANSFER_FILES, TransferBatch},
+    io::{RecvStream, SendStream},
+};
 
 pub const MAX_CONTROL_FRAME_BYTES: usize = 96 * 1024 * 1024;
-pub const MAX_TRANSFER_FILES: usize = 256;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncRequest {
@@ -65,8 +67,28 @@ pub struct TransferReady<F = Vec<TransferFile>> {
 pub struct TransferResponse<M = Manifest, F = Vec<TransferFile>> {
     pub(crate) protocol_version: u16,
     pub(crate) share_id: ShareId,
-    pub(crate) manifest: M,
+    pub(crate) manifest_digest: [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest: Option<M>,
     pub(crate) files: F,
+}
+
+impl<'a> TransferResponse<&'a Manifest, &'a [TransferFile]> {
+    pub fn new(
+        share_id: ShareId,
+        previous_digest: &[u8; 32],
+        manifest_digest: [u8; 32],
+        manifest: &'a Manifest,
+        files: &'a [TransferFile],
+    ) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            share_id,
+            manifest_digest,
+            manifest: (previous_digest != &manifest_digest).then_some(manifest),
+            files,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -192,15 +214,28 @@ pub fn validate_transfer_ready<F: AsRef<[TransferFile]>>(
     Ok(())
 }
 
-pub fn validate_transfer_response(
-    response: &TransferResponse,
+pub fn validate_transfer_response<'a>(
+    response: &'a TransferResponse,
     share_id: ShareId,
-) -> Result<ValidatedManifest<'_>> {
+    previous: ValidatedManifest<'a>,
+    previous_digest: &[u8; 32],
+) -> Result<ValidatedManifest<'a>> {
     if response.protocol_version != PROTOCOL_VERSION || response.share_id != share_id {
         bail!("file transfer response has an incompatible protocol or share ID");
     }
-    let validated = ValidatedManifest::validate(&response.manifest, share_id)?;
-    validate_transfer_files(&response.files, &response.manifest)?;
+    let validated = if let Some(manifest) = &response.manifest {
+        let validated = ValidatedManifest::validate(manifest, share_id)?;
+        if manifest.sync_digest_after_validation() != response.manifest_digest {
+            bail!("file transfer response manifest does not match its digest");
+        }
+        validated
+    } else {
+        if &response.manifest_digest != previous_digest {
+            bail!("file transfer response references an unknown manifest digest");
+        }
+        previous
+    };
+    validate_transfer_files(&response.files, validated.for_share(share_id)?)?;
     Ok(validated)
 }
 
@@ -215,6 +250,7 @@ fn validate_transfer_file_shapes_iter<'a>(
         bail!("network transfer contains too many files");
     }
     let mut unique = HashSet::with_capacity(files.len());
+    let mut batch = TransferBatch::default();
     for file in files {
         validate_manifest_path(&file.path)?;
         validate_sha256(&file.sha256)?;
@@ -223,6 +259,9 @@ fn validate_transfer_file_shapes_iter<'a>(
         }
         if !unique.insert(&file.path) {
             bail!("network transfer contains duplicate file paths");
+        }
+        if !batch.try_add(file.size) {
+            bail!("network transfer exceeds its batch byte limit");
         }
     }
     Ok(())

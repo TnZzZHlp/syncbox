@@ -22,6 +22,7 @@ pub struct PeerDetails {
     pub connected: bool,
     pub transport: Option<PeerTransport>,
     pub remote_addr: Option<String>,
+    pub download_bytes_per_second: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -73,6 +74,8 @@ impl App {
                     connected: connection.is_some(),
                     transport: connection.map(|connection| connection.transport),
                     remote_addr: connection.and_then(|connection| connection.remote_addr.clone()),
+                    download_bytes_per_second: connection
+                        .and_then(|connection| connection.download_bytes_per_second),
                 })
                 .collect::<Vec<_>>();
             shares.push(SharePeers {
@@ -135,6 +138,9 @@ impl SharePeers {
                 let _ = write!(connection, " ({address})");
             }
             lines.push(format!("  Connection: {connection}"));
+            if let Some(rate) = peer.download_bytes_per_second {
+                lines.push(format!("  Download: {}", format_download_rate(rate)));
+            }
             lines.push(format!(
                 "  Added at: {}",
                 display_optional(peer.added_at.as_deref())
@@ -147,4 +153,17 @@ impl SharePeers {
         lines.push(String::new());
         lines.join("\n")
     }
+}
+
+fn format_download_rate(rate: u64) -> String {
+    for (divisor, unit) in [(1 << 30, "GiB/s"), (1 << 20, "MiB/s"), (1 << 10, "KiB/s")] {
+        if rate >= divisor {
+            return format!(
+                "{}.{} {unit}",
+                rate / divisor,
+                rate % divisor * 10 / divisor
+            );
+        }
+    }
+    format!("{rate} B/s")
 }

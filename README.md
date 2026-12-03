@@ -39,7 +39,7 @@ Syncbox is a Rust command-line application for synchronizing multiple independen
 
 ## Upgrades
 
-Protocol version 8 is incompatible with earlier protocol versions. Stop the services, upgrade
+Protocol version 9 is incompatible with earlier protocol versions. Stop the services, upgrade
 all peers in a share, then restart them. Ordinary shares remain peer to peer and do not reclaim
 tombstones until a P2P roster is explicitly configured. A v1.5.0 owner-mode share does not start
 on v1.5.1: migrate a verified copy to a new share ID, then synchronize the new members before
@@ -86,8 +86,10 @@ is the selected path's IP address and port for `ipv4` or `ipv6`, or the relay UR
 (not the peer's IP). It is `null` for `pending` (no selected path) or `other`. Path changes and
 disconnects are picked up on runtime updates, including the two-second heartbeat. When the runtime
 is stopped or its heartbeat is stale, the connected count is zero and known peers show
-`connected: false` with `null` transport and address. Last-seen timestamps are stored observations,
-not live reachability checks.
+`connected: false` with `null` transport and address. Each connected peer's download speed averages
+file payload received on this share over the latest heartbeat interval (normally two seconds).
+In JSON, `download_bytes_per_second` is zero for an idle peer and `null` when unavailable.
+Last-seen timestamps are stored observations, not live reachability checks.
 
 `syncbox ticket` reprints an existing share credential. A ShareTicket is a bearer credential: anyone who obtains the complete ticket can join that share. Do not put tickets in logs or public issue reports.
 
@@ -168,9 +170,11 @@ CROSS_CONTAINER_ENGINE=podman cross build --release --target x86_64-pc-windows-g
 The current protocol streams file contents in binary chunks of up to 1 MiB, each prefixed by a
 16-byte big-endian header: file index (u32, in the agreed transfer list), offset (u64), and payload
 length (u32). Receivers validate the header before allocating payload storage and verify each
-completed file against its SHA-256, including resumed files. There are no per-file or per-exchange
-byte limits. Each exchange handles up to 256 files, with additional files left pending, and JSON
-control frames are capped at 96 MiB.
+completed file against its SHA-256, including resumed files. Each exchange handles up to 1,024 files
+and 256 MiB of total file size per direction. A file larger than 256 MiB is transferred on its own
+and can still resume. Additional files are left pending. If the responding peer's manifest digest
+has not changed during the exchange, its final response reuses the manifest already sent in that
+exchange. JSON control frames are capped at 96 MiB.
 
 ## License
 

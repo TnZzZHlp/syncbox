@@ -27,11 +27,13 @@ use crate::{
 };
 
 mod auth;
+mod batch;
 mod client;
 mod connection_cache;
 mod connectivity;
 mod diagnostics;
 mod discovery;
+mod download_rates;
 mod incoming;
 mod io;
 mod lifecycle;

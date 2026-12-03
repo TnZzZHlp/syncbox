@@ -22,6 +22,7 @@ use crate::{
 
 use super::{
     HASH_BUFFER_BYTES,
+    batch::TransferBatch,
     io::{RecvStream, SendStream},
     local::{
         ensure_local_directory, local_file_matches_entry, manifest_path_depth, remove_local_path,
@@ -31,10 +32,9 @@ use super::{
     run_blocking,
     state::{ActiveShare, unsupported_symlink_count},
     wire::{
-        FilePayload, MAX_TRANSFER_FILES, TransferFile, TransferReady, TransferRequest,
-        ValidatedManifest, validate_file_payloads, validate_path_list,
-        validate_transfer_file_shapes, validate_transfer_files, validate_transfer_files_iter,
-        validate_transfer_ready,
+        FilePayload, TransferFile, TransferReady, TransferRequest, ValidatedManifest,
+        validate_file_payloads, validate_path_list, validate_transfer_file_shapes,
+        validate_transfer_files, validate_transfer_files_iter, validate_transfer_ready,
     },
 };
 
@@ -48,38 +48,54 @@ pub struct ApplyOutcome {
 }
 pub fn make_transfer_request(
     share: &Arc<ActiveShare>,
-    local: &Manifest,
+    advertised_local: Option<&Manifest>,
     remote: &Manifest,
 ) -> Result<(TransferRequest, usize)> {
+    let applied_snapshot;
+    let download_manifest = if let Some(manifest) = advertised_local {
+        manifest
+    } else {
+        applied_snapshot = share.manifest_snapshot()?;
+        &applied_snapshot.manifest
+    };
     let mut download_paths = Vec::new();
     let mut download_resumes = Vec::new();
+    let mut download_batch = TransferBatch::default();
     for (path, remote_entry) in &remote.entries {
         let remote_record = ManifestRecordRef::File(remote_entry);
-        let local_record = local.record(path);
-        if matches!(select_record(local_record, Some(remote_record)), Some(selected) if selected.version() == remote_record.version() && selected.is_tombstone() == remote_record.is_tombstone())
-        {
+        let local_record = download_manifest.record(path);
+        let needs_payload = if advertised_local.is_none() {
+            remote_record_wins(local_record, Some(remote_record))
+        } else {
+            let remote_selected = matches!(select_record(local_record, Some(remote_record)), Some(selected) if selected.version() == remote_record.version() && selected.is_tombstone() == remote_record.is_tombstone());
             let local_content_matches = matches!(
                 local_record,
                 Some(ManifestRecordRef::File(entry))
                     if entry.size == remote_entry.size && entry.sha256 == remote_entry.sha256
             );
-            if !local_content_matches {
-                download_paths.push(path.clone());
-                download_resumes.push(TransferFile {
-                    path: path.clone(),
-                    sha256: remote_entry.sha256.clone(),
-                    size: remote_entry.size,
-                    offset: partial_size(share, path, &remote_entry.sha256, remote_entry.size)?,
-                });
-                if download_paths.len() == MAX_TRANSFER_FILES {
-                    break;
-                }
-            }
+            remote_selected && !local_content_matches
+        };
+        if !needs_payload {
+            continue;
         }
+        if !download_batch.try_add(remote_entry.size) {
+            break;
+        }
+        download_paths.push(path.clone());
+        download_resumes.push(TransferFile {
+            path: path.clone(),
+            sha256: remote_entry.sha256.clone(),
+            size: remote_entry.size,
+            offset: partial_size(share, path, &remote_entry.sha256, remote_entry.size)?,
+        });
     }
     let mut uploads = Vec::new();
-    let mut requested_uploads = 0_usize;
-    for (path, local_entry) in &local.entries {
+    let mut upload_batch = TransferBatch::default();
+    let mut pending_updates = 0_usize;
+    for (path, local_entry) in advertised_local
+        .into_iter()
+        .flat_map(|manifest| &manifest.entries)
+    {
         let local_record = ManifestRecordRef::File(local_entry);
         let remote_record = remote.record(path);
         let selected = select_record(Some(local_record), remote_record);
@@ -90,18 +106,18 @@ pub fn make_transfer_request(
                 if entry.size == local_entry.size && entry.sha256 == local_entry.sha256
         );
         if local_wins && !remote_content_matches {
-            requested_uploads += 1;
-            if uploads.len() < MAX_TRANSFER_FILES {
+            if pending_updates == 0 && upload_batch.try_add(local_entry.size) {
                 uploads.push(TransferFile {
                     path: path.clone(),
                     sha256: local_entry.sha256.clone(),
                     size: local_entry.size,
                     offset: 0,
                 });
+            } else {
+                pending_updates += 1;
             }
         }
     }
-    let pending_updates = requested_uploads.saturating_sub(uploads.len());
     Ok((
         TransferRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -247,10 +263,14 @@ pub fn build_transfer_files(
         && resumes.len() >= MIN_BINARY_SEARCH_RESUMES
         && resumes.is_sorted_by(|left, right| left.path <= right.path);
     let mut files = Vec::new();
+    let mut batch = TransferBatch::default();
     for path in paths {
         let Some(entry) = manifest.entries.get(path) else {
             continue;
         };
+        if !batch.try_add(entry.size) {
+            break;
+        }
         let resume = if use_binary_search {
             resumes
                 .binary_search_by(|resume| resume.path.cmp(path))
@@ -462,6 +482,10 @@ pub async fn receive_file_chunks<R: tokio::io::AsyncRead + Unpin>(
     recv: &mut R,
 ) -> Result<Vec<CompletedFile>> {
     validate_transfer_file_shapes(files)?;
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let download = share.download_counter(peer_endpoint_id);
     let mut completed = Vec::new();
     let mut data = Vec::new();
     for (file_index, file) in files.iter().enumerate() {
@@ -488,7 +512,19 @@ pub async fn receive_file_chunks<R: tokio::io::AsyncRead + Unpin>(
         }
         let mut offset = file.offset;
         while offset < file.size {
-            let count = read_chunk(recv, file_index, offset, file.size - offset, &mut data).await?;
+            let count = read_chunk(
+                recv,
+                file_index,
+                offset,
+                file.size - offset,
+                &mut data,
+                |bytes| {
+                    if let Some(download) = &download {
+                        download.add(bytes);
+                    }
+                },
+            )
+            .await?;
             destination
                 .write_all(&data[..count])
                 .await
@@ -559,6 +595,12 @@ pub struct CompletedFile {
     pub(crate) staged_path: PathBuf,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum FileReuse {
+    VerifyLocalContent,
+    RequirePayload,
+}
+
 #[allow(dead_code)]
 pub fn apply_remote_transfer(
     share: &Arc<ActiveShare>,
@@ -574,7 +616,7 @@ pub fn apply_remote_transfer(
             .map_err(|_| anyhow!("network file payload is not valid base64url"))?;
         file_data.insert(file.path.as_str(), IncomingFile::Bytes(bytes));
     }
-    apply_remote_transfer_impl(share, remote, &file_data)
+    apply_remote_transfer_impl(share, remote, &file_data, FileReuse::VerifyLocalContent)
 }
 
 #[allow(dead_code)]
@@ -587,13 +629,15 @@ pub fn apply_remote_staged_transfer(
         share,
         ValidatedManifest::validate(remote, share.share_id)?,
         files,
+        FileReuse::VerifyLocalContent,
     )
 }
 
-pub fn apply_validated_remote_staged_transfer(
+pub(super) fn apply_validated_remote_staged_transfer(
     share: &Arc<ActiveShare>,
     remote: ValidatedManifest<'_>,
     files: &[CompletedFile],
+    file_reuse: FileReuse,
 ) -> Result<ApplyOutcome> {
     let remote = remote.for_share(share.share_id)?;
     validate_transfer_files_iter(files.iter().map(|file| &file.file), remote)?;
@@ -604,7 +648,7 @@ pub fn apply_validated_remote_staged_transfer(
             IncomingFile::Staged(file.staged_path.as_path()),
         );
     }
-    let result = apply_remote_transfer_impl(share, remote, &file_data);
+    let result = apply_remote_transfer_impl(share, remote, &file_data, file_reuse);
     if result.is_ok() {
         for file in files {
             let _ = fs::remove_file(&file.staged_path);
@@ -613,10 +657,11 @@ pub fn apply_validated_remote_staged_transfer(
     result
 }
 
-pub fn apply_remote_transfer_impl(
+fn apply_remote_transfer_impl(
     share: &Arc<ActiveShare>,
     remote: &Manifest,
     file_data: &BTreeMap<&str, IncomingFile<'_>>,
+    file_reuse: FileReuse,
 ) -> Result<ApplyOutcome> {
     let root = share.local_root()?;
     let local_snapshot = share.manifest_snapshot()?;
@@ -702,6 +747,8 @@ pub fn apply_remote_transfer_impl(
             candidate.symlinks.remove(path);
             candidate.entries.insert(path.clone(), entry.clone());
             applied_records = applied_records.saturating_add(1);
+        } else if matches!(file_reuse, FileReuse::RequirePayload) {
+            pending_downloads = pending_downloads.saturating_add(1);
         } else {
             // Metadata-only changes, including chmod, do not need to retransmit unchanged
             // content. Keep the manifest conservative if the local file disappeared after its

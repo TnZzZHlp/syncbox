@@ -15,7 +15,10 @@ const fn transport(addr: Option<&TransportAddr>) -> PeerTransport {
     }
 }
 
-pub(super) fn connection_snapshot(connection: &Connection) -> PeerConnectionSnapshot {
+pub(super) fn connection_snapshot(
+    connection: &Connection,
+    download_bytes_per_second: u64,
+) -> PeerConnectionSnapshot {
     let paths = connection.paths();
     let selected = paths.iter().find(iroh::endpoint::Path::is_selected);
     let address = selected.as_ref().map(iroh::endpoint::Path::remote_addr);
@@ -32,6 +35,7 @@ pub(super) fn connection_snapshot(connection: &Connection) -> PeerConnectionSnap
         endpoint_id: connection.remote_id().to_string(),
         transport,
         remote_addr,
+        download_bytes_per_second: Some(download_bytes_per_second),
     }
 }
 

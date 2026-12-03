@@ -25,6 +25,7 @@ fn runtime_status_validates_peer_connection_records() {
         endpoint_id: iroh::SecretKey::generate().public().to_string(),
         transport: PeerTransport::Ipv6,
         remote_addr: Some("[2001:db8::1]:443".to_owned()),
+        download_bytes_per_second: None,
     });
     status.validate().unwrap();
 

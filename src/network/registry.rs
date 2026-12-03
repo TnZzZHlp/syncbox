@@ -18,6 +18,7 @@ use crate::{
 };
 
 use super::{
+    lifecycle::heartbeat_loop,
     peer_sessions::sync_known_peers,
     scheduling::initial_sync_status,
     state::{ActiveShare, ShareRuntime, set_runtime_state, set_stopped},
@@ -86,7 +87,10 @@ pub async fn attempt_initial_sync(
             ));
         }
     };
-    let result = sync_known_peers(&endpoint, &share).await;
+    let result = tokio::select! {
+        result = sync_known_peers(&endpoint, &share) => result,
+        () = heartbeat_loop(&registry) => unreachable!("heartbeat loop returned"),
+    };
     endpoint.close().await;
     let outcome = match result {
         Ok(outcome) => outcome,

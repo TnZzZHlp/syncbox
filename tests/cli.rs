@@ -283,6 +283,7 @@ fn peers_json_filters_shares_by_id_prefix() {
                 "connected": false,
                 "transport": null,
                 "remote_addr": null,
+                "download_bytes_per_second": null,
             }],
         }]
     });
@@ -325,6 +326,7 @@ fn peers_displays_active_connection_in_text_and_json() {
         endpoint_id: endpoint_id.clone(),
         transport: PeerTransport::Ipv6,
         remote_addr: Some("[2001:db8::1]:443".to_owned()),
+        download_bytes_per_second: Some(1_572_864),
     });
     fs::write(
         data.join("shares")
@@ -340,7 +342,7 @@ fn peers_displays_active_connection_in_text_and_json() {
         .assert()
         .success()
         .stdout(contains(format!(
-            "Peer: {endpoint_id}\n  Connection: connected via ipv6 ([2001:db8::1]:443)\n"
+            "Peer: {endpoint_id}\n  Connection: connected via ipv6 ([2001:db8::1]:443)\n  Download: 1.5 MiB/s\n"
         )));
 
     let output = syncbox()
@@ -363,6 +365,7 @@ fn peers_displays_active_connection_in_text_and_json() {
             "connected": true,
             "transport": "ipv6",
             "remote_addr": "[2001:db8::1]:443",
+            "download_bytes_per_second": 1_572_864,
         }])
     );
 }

@@ -23,8 +23,8 @@ use super::{
         update_runtime,
     },
     transfer::{
-        apply_validated_remote_staged_transfer, make_transfer_request, receive_download_chunks,
-        send_upload_chunks,
+        FileReuse, apply_validated_remote_staged_transfer, make_transfer_request,
+        receive_download_chunks, send_upload_chunks,
     },
     wire::{
         ManifestMessage, SyncRequest, SyncResponse, TransferReady, TransferResponse,
@@ -164,7 +164,8 @@ pub async fn sync_with_peer(
     };
     write_json_frame(&mut send, &outbound_message).await?;
     let remote_message: ManifestMessage = read_json_frame(&mut recv).await?;
-    validate_manifest_message(&remote_message, share.share_id, &response.manifest_digest)?;
+    let previous_remote =
+        validate_manifest_message(&remote_message, share.share_id, &response.manifest_digest)?;
     info!(
         share_id = %share.share_id,
         peer_endpoint_id = %expected_peer,
@@ -177,7 +178,13 @@ pub async fn sync_with_peer(
 
     let (transfer, pending_updates) = {
         let _operation_lock = share.operation_lock.lock().await;
-        make_transfer_request(share, outbound_message.manifest, &remote_message.manifest)?
+        make_transfer_request(
+            share,
+            outbound_snapshot
+                .as_ref()
+                .map(|snapshot| &snapshot.manifest),
+            &remote_message.manifest,
+        )?
     };
     info!(
         share_id = %share.share_id,
@@ -202,7 +209,12 @@ pub async fn sync_with_peer(
         .finish()
         .context("unable to finish upload stream")?;
     let final_response: TransferResponse = read_json_frame(&mut recv).await?;
-    let validated_remote = validate_transfer_response(&final_response, share.share_id)?;
+    let validated_remote = validate_transfer_response(
+        &final_response,
+        share.share_id,
+        previous_remote,
+        &response.manifest_digest,
+    )?;
     info!(
         share_id = %share.share_id,
         peer_endpoint_id = %expected_peer,
@@ -214,8 +226,13 @@ pub async fn sync_with_peer(
         let completed =
             receive_download_chunks(share, expected_peer, &final_response.files, &mut recv).await?;
         let _operation_lock = share.operation_lock.lock().await;
+        let file_reuse = if outbound_snapshot.is_some() {
+            FileReuse::VerifyLocalContent
+        } else {
+            FileReuse::RequirePayload
+        };
         let applied = run_blocking(|| {
-            apply_validated_remote_staged_transfer(share, validated_remote, &completed)
+            apply_validated_remote_staged_transfer(share, validated_remote, &completed, file_reuse)
         })?;
         if applied.applied_records > 0 {
             update_runtime(share, |status, now_ms| {

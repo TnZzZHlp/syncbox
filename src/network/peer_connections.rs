@@ -1,14 +1,24 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    time::Instant,
+};
 
-use iroh::endpoint::{Connection, WeakConnectionHandle};
+use iroh::{
+    EndpointId,
+    endpoint::{Connection, WeakConnectionHandle},
+};
 
 use crate::types::PeerConnectionSnapshot;
 
-use super::diagnostics::connection_snapshot;
+use super::{
+    diagnostics::connection_snapshot,
+    download_rates::{DownloadCounter, DownloadRates},
+};
 
 #[derive(Default)]
 pub(super) struct PeerConnections {
     handles: BTreeMap<usize, WeakConnectionHandle>,
+    downloads: DownloadRates,
 }
 
 impl PeerConnections {
@@ -18,7 +28,14 @@ impl PeerConnections {
             .or_insert_with(|| connection.weak_handle());
     }
 
-    pub(super) fn snapshots(&mut self) -> Vec<PeerConnectionSnapshot> {
+    pub(super) fn download_counter(&mut self, peer: EndpointId) -> DownloadCounter {
+        self.downloads.counter(peer)
+    }
+
+    pub(super) fn snapshots(&mut self, heartbeat: bool) -> Vec<PeerConnectionSnapshot> {
+        if heartbeat {
+            self.downloads.sample(Instant::now());
+        }
         let mut peers = BTreeMap::new();
         self.handles.retain(|_, handle| {
             let Some(connection) = handle
@@ -27,8 +44,9 @@ impl PeerConnections {
             else {
                 return false;
             };
-            let snapshot = connection_snapshot(&connection);
-            match peers.entry(connection.remote_id()) {
+            let peer = connection.remote_id();
+            let snapshot = connection_snapshot(&connection, self.downloads.bytes_per_second(&peer));
+            match peers.entry(peer) {
                 Entry::Vacant(entry) => {
                     entry.insert(snapshot);
                 }
@@ -45,6 +63,6 @@ impl PeerConnections {
     }
 
     pub(super) fn clear(&mut self) {
-        self.handles.clear();
+        *self = Self::default();
     }
 }

@@ -21,6 +21,7 @@ use crate::{
 };
 
 use super::{
+    download_rates::DownloadCounter,
     local::{config_root, directory_root},
     peer_connections::PeerConnections,
     scheduling::{PeerSchedule, SyncOutcome},
@@ -73,6 +74,13 @@ impl ManifestSnapshot {
 }
 
 impl ActiveShare {
+    pub(super) fn download_counter(&self, peer: EndpointId) -> Option<DownloadCounter> {
+        self.runtime
+            .lock()
+            .ok()
+            .map(|mut runtime| runtime.peers.download_counter(peer))
+    }
+
     pub(crate) async fn retry_peers(&self) {
         self.network_generation.fetch_add(1, Ordering::AcqRel);
         let mut schedules = self.peer_schedule.lock().await;
@@ -298,7 +306,7 @@ fn persist_runtime(
             if status.state == RuntimeState::Stopped {
                 peers.clear();
             }
-            status.peer_connections = peers.snapshots();
+            status.peer_connections = peers.snapshots(heartbeat);
             status.connected_peers = status.peer_connections.len();
             if heartbeat
                 && share.managed

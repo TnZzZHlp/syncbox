@@ -39,8 +39,19 @@ use crate::{
     chunk::MAX_CHUNK_BYTES,
     manifest::{MANIFEST_FORMAT_VERSION, Manifest, ManifestEntry, SymlinkEntry},
     network::{
-        auth::*, client::*, incoming::*, io::IO_IDLE_TIMEOUT, io::ProgressIo, lifecycle::*,
-        registry::*, scheduling::*, state::*, transfer::*, transport::ConnectionPool, wire::*,
+        auth::*,
+        batch::{MAX_TRANSFER_BATCH_BYTES, MAX_TRANSFER_FILES},
+        client::*,
+        incoming::*,
+        io::IO_IDLE_TIMEOUT,
+        io::ProgressIo,
+        lifecycle::*,
+        registry::*,
+        scheduling::*,
+        state::*,
+        transfer::*,
+        transport::ConnectionPool,
+        wire::*,
     },
     types::{
         ClockState, FORMAT_VERSION, HlcTimestamp, KnownPeers, PROTOCOL_VERSION, RuntimeStatus,
@@ -50,6 +61,7 @@ use crate::{
 
 mod auth;
 mod connection_cache;
+mod download_rates;
 mod lifecycle;
 mod local;
 #[cfg(unix)]

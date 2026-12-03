@@ -368,7 +368,7 @@ fn metadata_only_permission_updates_do_not_need_file_payloads() {
         management_epoch: None,
         tombstones: BTreeMap::new(),
     };
-    let (transfer, pending_updates) = make_transfer_request(&share, &local, &remote).unwrap();
+    let (transfer, pending_updates) = make_transfer_request(&share, Some(&local), &remote).unwrap();
     assert_eq!(pending_updates, 0);
     assert_eq!(transfer.download_paths, Vec::<String>::new());
     assert!(transfer.uploads.is_empty());

@@ -182,7 +182,8 @@ pub async fn run_cycles(
     // Connection and transfer deadlines may be much longer than the status freshness window.
     // Refresh status independently so a healthy process is never reported as stopped merely
     // because one peer is slow or unreachable.
-    let heartbeat_task = spawn_heartbeat_loop(registry.clone());
+    let heartbeat_registry = registry.clone();
+    let heartbeat_task = tokio::spawn(async move { heartbeat_loop(&heartbeat_registry).await });
     let result = if once {
         run_sync_cycle_until_shutdown(endpoint, registry, wait_for_shutdown_signal())
             .await
@@ -215,16 +216,14 @@ pub async fn run_sync_cycle_until_shutdown(
     }
 }
 
-pub fn spawn_heartbeat_loop(registry: ShareRegistry) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
-        loop {
-            heartbeat.tick().await;
-            for share in registry.values() {
-                let _ = refresh_heartbeat(&share);
-            }
+pub(super) async fn heartbeat_loop(registry: &ShareRegistry) {
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    loop {
+        heartbeat.tick().await;
+        for share in registry.values() {
+            let _ = refresh_heartbeat(&share);
         }
-    })
+    }
 }
 
 pub async fn wait_for_shutdown_signal() -> Result<()> {

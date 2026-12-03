@@ -27,8 +27,8 @@ use super::{
         unsupported_symlink_count, update_runtime,
     },
     transfer::{
-        apply_validated_remote_staged_transfer, build_transfer_files, make_transfer_ready,
-        receive_upload_chunks, send_file_chunks_from_root,
+        FileReuse, apply_validated_remote_staged_transfer, build_transfer_files,
+        make_transfer_ready, receive_upload_chunks, send_file_chunks_from_root,
     },
     transport::CONNECTION_IDLE_TIMEOUT,
     wire::{
@@ -265,7 +265,12 @@ async fn handle_sync_stream(
         .await?;
         let _operation_lock = share.operation_lock.lock().await;
         let applied = run_blocking(|| {
-            apply_validated_remote_staged_transfer(&share, validated_remote, &uploaded)
+            apply_validated_remote_staged_transfer(
+                &share,
+                validated_remote,
+                &uploaded,
+                FileReuse::VerifyLocalContent,
+            )
         })?;
         let final_manifest = share.manifest_snapshot()?;
         let files = build_transfer_files(
@@ -286,12 +291,13 @@ async fn handle_sync_stream(
     };
     write_json_frame(
         &mut send,
-        &TransferResponse {
-            protocol_version: PROTOCOL_VERSION,
-            share_id: share.share_id,
-            manifest: &final_manifest.manifest,
-            files: &files,
-        },
+        &TransferResponse::new(
+            share.share_id,
+            &local_digest,
+            final_manifest.digest,
+            &final_manifest.manifest,
+            &files,
+        ),
     )
     .await?;
     send_file_chunks_from_root(&share, peer_endpoint_id, &files, &mut send).await?;

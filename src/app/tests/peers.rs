@@ -65,11 +65,13 @@ fn peers_displays_connections_only_for_an_active_runtime() {
             endpoint_id: known_id.clone(),
             transport: PeerTransport::Ipv4,
             remote_addr: Some("192.0.2.1:1234".to_owned()),
+            download_bytes_per_second: Some(512),
         },
         PeerConnectionSnapshot {
             endpoint_id: new_id.clone(),
             transport: PeerTransport::Relay,
             remote_addr: Some("https://relay.example".to_owned()),
+            download_bytes_per_second: None,
         },
     ];
     app.paths().save_runtime_status(share_id, &runtime).unwrap();
@@ -120,6 +122,7 @@ fn peers_displays_connections_only_for_an_active_runtime() {
         assert!(!peer.connected);
         assert_eq!(peer.transport, None);
         assert_eq!(peer.remote_addr, None);
+        assert_eq!(peer.download_bytes_per_second, None);
         assert!(!inactive.human_text().contains("192.0.2.1"));
     }
 }

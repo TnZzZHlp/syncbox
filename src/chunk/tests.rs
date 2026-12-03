@@ -10,11 +10,18 @@ async fn binary_chunks_preserve_resumed_offsets_and_file_order() {
     };
     let receive = async {
         let mut buffer = Vec::new();
-        let count = read_chunk(&mut receiver, 0, 73, MAX_CHUNK_BYTES as u64, &mut buffer)
-            .await
-            .unwrap();
+        let count = read_chunk(
+            &mut receiver,
+            0,
+            73,
+            MAX_CHUNK_BYTES as u64,
+            &mut buffer,
+            |_| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(&buffer[..count], payload.as_slice());
-        let count = read_chunk(&mut receiver, 1, 0, 4, &mut buffer)
+        let count = read_chunk(&mut receiver, 1, 0, 4, &mut buffer, |_| {})
             .await
             .unwrap();
         assert_eq!(&buffer[..count], b"next");
@@ -37,7 +44,7 @@ async fn invalid_chunk_headers_are_rejected_before_allocation() {
         header.extend_from_slice(&length.to_be_bytes());
         let mut buffer = Vec::new();
         assert!(
-            read_chunk(&mut header.as_slice(), 0, 0, remaining, &mut buffer)
+            read_chunk(&mut header.as_slice(), 0, 0, remaining, &mut buffer, |_| {})
                 .await
                 .is_err()
         );
@@ -50,9 +57,13 @@ async fn truncated_chunk_payloads_are_rejected() {
     let mut bytes = Vec::new();
     write_chunk(&mut bytes, 0, 0, b"payload").await.unwrap();
     bytes.pop();
+    let mut downloaded = 0;
     assert!(
-        read_chunk(&mut bytes.as_slice(), 0, 0, 7, &mut Vec::new())
-            .await
-            .is_err()
+        read_chunk(&mut bytes.as_slice(), 0, 0, 7, &mut Vec::new(), |bytes| {
+            downloaded += bytes;
+        })
+        .await
+        .is_err()
     );
+    assert_eq!(downloaded, 6);
 }

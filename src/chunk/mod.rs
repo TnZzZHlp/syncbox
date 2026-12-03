@@ -34,6 +34,7 @@ pub async fn read_chunk<R: AsyncRead + Unpin>(
     offset: u64,
     remaining: u64,
     buffer: &mut Vec<u8>,
+    mut on_payload: impl FnMut(usize),
 ) -> Result<usize> {
     let mut header = [0_u8; 16];
     reader
@@ -51,10 +52,18 @@ pub async fn read_chunk<R: AsyncRead + Unpin>(
     if buffer.len() < length {
         buffer.resize(length, 0);
     }
-    reader
-        .read_exact(&mut buffer[..length])
-        .await
-        .context("unable to read chunk payload")?;
+    let mut filled = 0;
+    while filled < length {
+        let count = reader
+            .read(&mut buffer[filled..length])
+            .await
+            .context("unable to read chunk payload")?;
+        if count == 0 {
+            bail!("unable to read chunk payload: unexpected end of stream");
+        }
+        on_payload(count);
+        filled += count;
+    }
     Ok(length)
 }
 

@@ -105,6 +105,90 @@ fn validated_manifest_does_not_trust_new_upload_descriptors() {
 }
 
 #[test]
+fn transfer_response_reuses_the_verified_manifest_for_the_same_digest() {
+    let share_id = ShareId([112; 32]);
+    let manifest = Manifest::empty(share_id, 1);
+    let digest = manifest.sync_digest(share_id).unwrap();
+    let previous = ValidatedManifest::validate(&manifest, share_id).unwrap();
+
+    let response = TransferResponse::new(share_id, &digest, digest, &manifest, &[]);
+    let encoded = serde_json::to_value(response).unwrap();
+    assert!(encoded.get("manifest").is_none());
+    let decoded: TransferResponse = serde_json::from_value(encoded).unwrap();
+    let validated = validate_transfer_response(&decoded, share_id, previous, &digest).unwrap();
+    assert!(std::ptr::eq(
+        validated.for_share(share_id).unwrap(),
+        &raw const manifest
+    ));
+}
+
+#[test]
+fn transfer_response_transmits_a_changed_manifest() {
+    let share_id = ShareId([113; 32]);
+    let endpoint = SecretKey::from_bytes(&[114; 32]).public();
+    let manifest = Manifest::empty(share_id, 1);
+    let digest = manifest.sync_digest(share_id).unwrap();
+    let previous = ValidatedManifest::validate(&manifest, share_id).unwrap();
+    let mut changed = manifest.clone();
+    changed.entries.insert(
+        "file".to_owned(),
+        ManifestEntry {
+            size: 1,
+            modified_at_ns: 0,
+            sha256: "a".repeat(64),
+            permissions: None,
+            version: timestamp(2, endpoint),
+        },
+    );
+    let updated_digest = changed.sync_digest(share_id).unwrap();
+
+    let response = TransferResponse::new(share_id, &digest, updated_digest, &changed, &[]);
+    let encoded = serde_json::to_vec(&response).unwrap();
+    let decoded: TransferResponse = serde_json::from_slice(&encoded).unwrap();
+    let validated = validate_transfer_response(&decoded, share_id, previous, &digest).unwrap();
+    assert_eq!(
+        validated.for_share(share_id).unwrap().entries["file"],
+        changed.entries["file"]
+    );
+}
+
+#[test]
+fn transfer_response_rejects_a_digest_reference_without_its_manifest() {
+    let share_id = ShareId([115; 32]);
+    let manifest = Manifest::empty(share_id, 1);
+    let digest = manifest.sync_digest(share_id).unwrap();
+    let previous = ValidatedManifest::validate(&manifest, share_id).unwrap();
+    let mut response = TransferResponse {
+        protocol_version: PROTOCOL_VERSION,
+        share_id,
+        manifest_digest: digest,
+        manifest: None,
+        files: Vec::new(),
+    };
+    response.manifest_digest[0] ^= 1;
+    assert!(validate_transfer_response(&response, share_id, previous, &digest).is_err());
+}
+
+#[test]
+fn transfer_description_rejects_multiple_files_over_the_byte_limit() {
+    let files = [
+        TransferFile {
+            path: "full".to_owned(),
+            sha256: "a".repeat(64),
+            size: MAX_TRANSFER_BATCH_BYTES,
+            offset: 0,
+        },
+        TransferFile {
+            path: "extra".to_owned(),
+            sha256: "b".repeat(64),
+            size: 1,
+            offset: 0,
+        },
+    ];
+    assert!(validate_transfer_file_shapes(&files).is_err());
+}
+
+#[test]
 fn sync_request_carries_only_the_manifest_digest() {
     let share_id = ShareId([42; 32]);
     let manifest = Manifest::empty(share_id, 1);

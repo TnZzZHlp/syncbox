@@ -139,6 +139,65 @@ async fn authenticated_connections_report_direct_paths_on_both_shares_until_disc
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initial_sync_downloads_the_next_batch_on_a_second_pull() {
+    use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets};
+
+    let lookup = MemoryLookup::new();
+    let client = Endpoint::builder(presets::Minimal)
+        .address_lookup(lookup.clone())
+        .bind()
+        .await
+        .unwrap();
+    let server = Endpoint::builder(presets::Minimal)
+        .alpns(vec![SYNCBOX_ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    lookup.add_endpoint_info(server.addr());
+    let temporary = TempDir::new().unwrap();
+    let client_root = temporary.path().join("client").join("shared");
+    let server_root = temporary.path().join("server").join("shared");
+    fs::create_dir_all(&client_root).unwrap();
+    fs::create_dir_all(&server_root).unwrap();
+    for index in 0..MAX_TRANSFER_FILES {
+        fs::write(server_root.join(format!("a-{index:04}")), b"").unwrap();
+    }
+    fs::write(server_root.join("deferred"), b"second batch").unwrap();
+    let share_id = ShareId([74; 32]);
+    let local = active_share(&client_root, Manifest::empty(share_id, 0), client.id());
+    let remote = active_share(&server_root, Manifest::empty(share_id, 0), server.id());
+    let mut config = local.config().unwrap();
+    config.initial_sync_complete = false;
+    local.paths.save_config(&config).unwrap();
+    local.replace_config(config).unwrap();
+    scan_and_save(&remote, &remote.config().unwrap()).unwrap();
+    let registry = ShareRegistry {
+        shares: Arc::new(HashMap::from([(share_id, remote)])),
+    };
+    let handler = spawn_accept_loop(server.clone(), registry);
+
+    timeout(Duration::from_secs(20), async {
+        let first = sync_with_peer(&client, &local, server.id()).await.unwrap();
+        assert_eq!(first.pending_downloads, 1);
+        assert!(!local.config().unwrap().initial_sync_complete);
+        assert!(!client_root.join("deferred").exists());
+
+        let second = sync_with_peer(&client, &local, server.id()).await.unwrap();
+        assert_eq!(second.pending_downloads, 0);
+        assert!(local.config().unwrap().initial_sync_complete);
+        assert_eq!(
+            fs::read(client_root.join("deferred")).unwrap(),
+            b"second batch"
+        );
+    })
+    .await
+    .unwrap();
+    client.close().await;
+    server.close().await;
+    handler.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_receiver_waits_for_stream_capacity_instead_of_resetting_the_stream() {
     use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets};
