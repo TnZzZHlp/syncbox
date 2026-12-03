@@ -193,6 +193,8 @@ pub fn load_registry(
                 operation_lock: Arc::new(Mutex::new(())),
                 causal_object_gate: Arc::new(tokio::sync::RwLock::new(())),
                 causal_objects_dirty: Arc::new(AtomicBool::new(true)),
+                causal_object_checks: Arc::default(),
+                causal_scan_hashes: Arc::default(),
                 managed: management.is_some(),
                 control_key,
                 management_gate: Arc::new(Mutex::new(())),

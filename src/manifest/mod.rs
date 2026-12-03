@@ -26,7 +26,7 @@ mod path;
 mod scan;
 
 pub(crate) use path::relative_manifest_path;
-pub(crate) use scan::scan_manifest_cached_after_validation;
+pub(crate) use scan::{ScanHashes, scan_live_manifest, scan_manifest_cached_after_validation};
 
 #[cfg(test)]
 pub(crate) use model::{MAX_CACHED_AUTHORS, VALID_AUTHORS, validate_timestamp};

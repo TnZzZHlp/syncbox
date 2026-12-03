@@ -12,17 +12,16 @@ use crate::{
     manifest::{
         Manifest,
         causal::{LocalPaths, Value},
-        current_time_ms, scan_manifest,
     },
     network::{
         local::{manifest_path_depth, safe_local_path, set_permissions},
         state::ActiveShare,
     },
     storage::{Installation, flush_directory, replace_materialized},
-    types::{ClockState, ShareId},
+    types::ShareId,
 };
 
-use super::{access::with_parent_access, replica::copy_verified};
+use super::{access::with_parent_access, read_causal_tree, replica::copy_verified};
 
 pub(super) fn snapshot(
     share: &Arc<ActiveShare>,
@@ -32,14 +31,7 @@ pub(super) fn snapshot(
     let changes = changed_paths(&pending.before, target)?;
     let root = share.local_root()?;
     cleanup_staging(share, &root, pending.id, &changes)?;
-    Ok(scan_manifest(
-        &root,
-        &Manifest::empty(share.share_id, 0),
-        ClockState::new(),
-        &share.local_endpoint_id,
-        current_time_ms(),
-    )?
-    .manifest)
+    read_causal_tree(share, &root)
 }
 
 pub(super) fn flush_before_rebase(

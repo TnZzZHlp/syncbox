@@ -14,13 +14,14 @@ use tokio::sync::Mutex;
 use tracing::{debug, info};
 
 use crate::{
-    manifest::{Manifest, current_time_ms, scan_manifest_cached_after_validation},
+    manifest::{Manifest, ScanHashes, current_time_ms, scan_manifest_cached_after_validation},
     runtime::RuntimeStatusCache,
     storage::DataPaths,
     types::{RuntimeState, RuntimeStatus, ShareConfig, ShareId, SyncHealth},
 };
 
 use super::{
+    causal::ObjectChecks,
     download_rates::DownloadCounter,
     local::{config_root, directory_root},
     peer_connections::PeerConnections,
@@ -39,6 +40,8 @@ pub struct ActiveShare {
     pub(crate) operation_lock: Arc<Mutex<()>>,
     pub(super) causal_object_gate: Arc<tokio::sync::RwLock<()>>,
     pub(super) causal_objects_dirty: Arc<AtomicBool>,
+    pub(super) causal_object_checks: Arc<ObjectChecks>,
+    pub(super) causal_scan_hashes: Arc<std::sync::Mutex<ScanHashes>>,
     pub(crate) managed: bool,
     pub(crate) control_key: Option<iroh::SecretKey>,
     pub(crate) management_gate: Arc<Mutex<()>>,

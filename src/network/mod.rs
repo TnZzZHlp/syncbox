@@ -109,6 +109,8 @@ pub async fn run(
 
     let accept_task = spawn_accept_loop(endpoint.clone(), registry.clone());
     let maintenance_task = spawn_pool_maintenance(endpoint.clone(), &registry);
+    let object_audit_task =
+        (!once).then(|| tokio::spawn(causal::run_audits(endpoint.clone(), registry.clone())));
     let scan_notify = Arc::new(Notify::new());
     let connectivity_task = (!once).then(|| {
         spawn_connectivity_monitor(endpoint.clone(), registry.clone(), Arc::clone(&scan_notify))
@@ -128,6 +130,11 @@ pub async fn run(
         && let Err(error) = task.await
     {
         warn!(error = %error, "connectivity monitor failed during shutdown");
+    }
+    if let Some(task) = object_audit_task
+        && let Err(error) = task.await
+    {
+        warn!(error = %error, "causal object audit failed during shutdown");
     }
     if let Err(error) = accept_task.await {
         warn!(

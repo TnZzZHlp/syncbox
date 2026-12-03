@@ -6,6 +6,9 @@ use iroh::{EndpointId, RelayUrl};
 use rand::RngExt as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+mod file_stamp;
+pub(crate) use file_stamp::FileStamp;
+
 const MIN_BINARY_SEARCH_PEERS: usize = 64;
 const KNOWN_PEERS_FORMAT_VERSION: u16 = 2;
 pub(crate) const MAX_KNOWN_PEERS: usize = 256;

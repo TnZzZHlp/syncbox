@@ -142,6 +142,77 @@ async fn joining_transfers_small_objects_across_multiple_request_frames() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn equal_states_skip_object_reads_until_an_audit_flags_damage() {
+    use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets};
+
+    let temporary = TempDir::new().unwrap();
+    let source = temporary.path().join("source");
+    let destination = temporary.path().join("destination");
+    let owner = App::with_paths(DataPaths::from_root(temporary.path().join("owner")));
+    let joiner = App::with_paths(DataPaths::from_root(temporary.path().join("joiner")));
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("file"), b"good").unwrap();
+    let registration = owner.init(&source, None).unwrap();
+    let id = registration.share_id;
+    joiner
+        .register_join(&registration.ticket, &destination)
+        .unwrap();
+    let lookup = MemoryLookup::new();
+    let mut peers = Vec::new();
+    for app in [&owner, &joiner] {
+        let identity = identity::load_existing(app.paths()).unwrap().unwrap();
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(identity.secret_key())
+            .address_lookup(lookup.clone())
+            .alpns(vec![SYNCBOX_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        lookup.add_endpoint_info(endpoint.addr());
+        let registry = load_registry(app.paths(), endpoint.id(), &[id]).unwrap();
+        peers.push((endpoint, registry));
+    }
+    let [(server, owner_registry), (client, joiner_registry)] = peers.as_slice() else {
+        unreachable!()
+    };
+    let task = spawn_accept_loop(server.clone(), owner_registry.clone());
+    let receiving = joiner_registry.get(id).unwrap();
+    timeout(Duration::from_secs(15), async {
+        sync_with_peer(client, &receiving, server.id())
+            .await
+            .unwrap();
+        let state = joiner.paths().load_causal(id).unwrap().state;
+        let files = state.files().unwrap();
+        let (hash, size) = files.first_key_value().unwrap();
+        let object = joiner.paths().object_path(id, hash).unwrap();
+        fs::write(&object, b"evil").unwrap();
+
+        let outcome = sync_with_peer(client, &receiving, server.id())
+            .await
+            .unwrap();
+        assert_eq!(outcome.pending_downloads, 0);
+        assert_eq!(fs::read(&object).unwrap(), b"evil");
+        assert!(
+            !receiving
+                .causal_object_checks
+                .audit(&receiving, hash, *size)
+                .unwrap()
+        );
+
+        sync_with_peer(client, &receiving, server.id())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&object).unwrap(), b"good");
+        assert_eq!(fs::read(destination.join("file")).unwrap(), b"good");
+    })
+    .await
+    .unwrap();
+    client.close().await;
+    server.close().await;
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pending_install_repairs_a_same_length_corrupt_object_from_an_equal_peer() {
     use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets};
 

@@ -12,10 +12,9 @@ use crate::{
     manifest::{
         Manifest,
         causal::{LocalPaths, Resolution, State, Value, with_wire_spellings},
-        current_time_ms, scan_manifest,
     },
     storage::{CausalStore, Installation},
-    types::{ClockState, ShareId},
+    types::ShareId,
 };
 
 use crate::network::{
@@ -28,6 +27,7 @@ use super::{
     materialize::{
         arm_type_removals, flush_before_rebase, install, snapshot, type_change_gap, values_match,
     },
+    read_causal_tree,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -40,10 +40,10 @@ fn require_objects(share: &ActiveShare, state: &State) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn missing_objects(share: &ActiveShare, state: &State) -> Result<usize> {
+fn missing_objects(share: &ActiveShare, state: &State) -> Result<usize> {
     let mut count = 0;
     for (hash, size) in state.files()? {
-        count += usize::from(!share.paths.has_object(share.share_id, hash, size)?);
+        count += usize::from(!share.causal_object_checks.has(share, hash, size)?);
     }
     Ok(count)
 }
@@ -101,14 +101,7 @@ pub(super) fn scan(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<
     }
     let root = share.local_root()?;
     let projection = store.state.project(share.local_endpoint_id);
-    let actual = scan_manifest(
-        &root,
-        &Manifest::empty(share.share_id, 0),
-        ClockState::new(),
-        &share.local_endpoint_id,
-        current_time_ms(),
-    )?
-    .manifest;
+    let actual = read_causal_tree(share, &root)?;
     let projected_paths = LocalPaths::new(&projection.manifest)?;
     let actual_paths = LocalPaths::new(&actual)?;
     let mut changes = 0;
@@ -344,7 +337,7 @@ fn capture_object(
     value: Option<&Value>,
 ) -> Result<()> {
     if let Some(Value::File { size, sha256, .. }) = value
-        && !share.paths.has_object(share.share_id, sha256, *size)?
+        && !share.causal_object_checks.has(share, sha256, *size)?
     {
         let source = safe_local_path(root, path, false)?;
         let metadata = fs::symlink_metadata(&source)?;

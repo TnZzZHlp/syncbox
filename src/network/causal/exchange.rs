@@ -114,11 +114,10 @@ async fn prepare_hello(
         let _operation = operation;
         observe_authenticated_peer_locked(&share, &connection)?;
         let mut store = share.paths.load_causal(share.share_id)?;
-        let recovering = store.installing.is_some();
         let ready = match replica::recover(&share, &mut store) {
             Err(error) if error.is::<replica::MissingObjects>() => false,
             Err(error) => return Err(error),
-            Ok(()) if !recovering && replica::missing_objects(&share, &store.state)? != 0 => false,
+            Ok(()) if share.causal_object_checks.needs_repair(&store.state)? => false,
             Ok(()) => {
                 if store.ready && store.state == State::empty(share.share_id) {
                     replica::scan(&share, &mut store)?;
@@ -270,8 +269,8 @@ async fn fetch_objects(
                     let file = complete.file;
                     verify_partial(&complete.staged_path, &file, &mut buffer)?;
                     if !share
-                        .paths
-                        .has_object(share.share_id, &file.sha256, file.size)?
+                        .causal_object_checks
+                        .has(&share, &file.sha256, file.size)?
                     {
                         let input = File::open(&complete.staged_path)?;
                         share
@@ -295,7 +294,7 @@ fn next_request(share: &Arc<ActiveShare>, files: &mut Inventory) -> Result<Vec<T
     let mut request_bytes = b"[]".len();
     let mut batch = TransferBatch::default();
     while let Some((hash, size)) = files.front() {
-        if share.paths.has_object(share.share_id, hash, *size)? {
+        if share.causal_object_checks.has(share, hash, *size)? {
             files.pop_front();
             continue;
         }

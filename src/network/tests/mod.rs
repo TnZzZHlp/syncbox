@@ -128,6 +128,8 @@ fn active_share(root: &Path, manifest: Manifest, endpoint: EndpointId) -> Arc<Ac
         operation_lock: Arc::new(Mutex::new(())),
         causal_object_gate: Arc::new(tokio::sync::RwLock::new(())),
         causal_objects_dirty: Arc::new(AtomicBool::new(true)),
+        causal_object_checks: Arc::default(),
+        causal_scan_hashes: Arc::default(),
         managed: false,
         control_key: None,
         management_gate: Arc::new(Mutex::new(())),

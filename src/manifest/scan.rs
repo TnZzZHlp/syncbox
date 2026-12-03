@@ -14,7 +14,7 @@ use iroh::EndpointId;
 use sha2::{Digest as _, Sha256};
 use walkdir::WalkDir;
 
-use crate::types::ClockState;
+use crate::types::{ClockState, FileStamp, ShareId};
 
 #[cfg(not(windows))]
 use super::model::validate_symlink_target;
@@ -25,6 +25,9 @@ use super::{
 };
 
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
+
+#[derive(Default)]
+pub struct ScanHashes(BTreeMap<String, (FileStamp, String)>);
 
 pub struct ScanResult<M = Manifest> {
     pub manifest: M,
@@ -61,17 +64,44 @@ pub fn scan_manifest(
     })
 }
 
+pub fn scan_live_manifest(
+    root: &Path,
+    share: ShareId,
+    endpoint: &EndpointId,
+    now_ms: u64,
+    hashes: &mut ScanHashes,
+) -> Result<Manifest> {
+    let empty = Manifest::empty(share, now_ms);
+    let cache = cfg!(unix).then_some(hashes);
+    Ok(
+        scan_after_validation(root, &empty, ClockState::new(), endpoint, now_ms, cache)?
+            .manifest
+            .into_owned(),
+    )
+}
+
 pub fn scan_manifest_cached_after_validation<'a>(
+    root: &Path,
+    previous: &'a Manifest,
+    clock: ClockState,
+    endpoint_id: &EndpointId,
+    now_ms: u64,
+) -> Result<ScanResult<Cow<'a, Manifest>>> {
+    scan_after_validation(root, previous, clock, endpoint_id, now_ms, None)
+}
+
+fn scan_after_validation<'a>(
     root: &Path,
     previous: &'a Manifest,
     mut clock: ClockState,
     endpoint_id: &EndpointId,
     now_ms: u64,
+    hashes: Option<&mut ScanHashes>,
 ) -> Result<ScanResult<Cow<'a, Manifest>>> {
     clock.validate()?;
     // Windows manifests have no POSIX permissions; only legacy manifests should synthesize them.
     let unknown_permissions_match = previous.format_version != LEGACY_MANIFEST_FORMAT_VERSION;
-    let discovered = discover_entries(root, previous, unknown_permissions_match)?;
+    let discovered = discover_entries(root, previous, unknown_permissions_match, hashes)?;
     if discovered.matches_previous(previous, unknown_permissions_match) {
         return Ok(ScanResult {
             manifest: Cow::Borrowed(previous),
@@ -303,6 +333,7 @@ fn discover_entries<'a>(
     root: &Path,
     previous: &'a Manifest,
     unknown_permissions_match: bool,
+    hashes: Option<&mut ScanHashes>,
 ) -> Result<DiscoveredEntries<'a>> {
     let metadata = fs::metadata(root)
         .with_context(|| format!("unable to inspect local directory {}", root.display()))?;
@@ -317,6 +348,7 @@ fn discover_entries<'a>(
     #[cfg(not(windows))]
     let mut symlinks = BTreeMap::new();
     let mut hash_buffer = Vec::new();
+    let mut next_hashes = BTreeMap::new();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry =
             entry.with_context(|| format!("unable to scan local directory {}", root.display()))?;
@@ -374,32 +406,55 @@ fn discover_entries<'a>(
             // always reflected in mtime/size (or permissions), so skipping the digest
             // recomputation is safe and turns repeated full-directory scans into
             // stat-only walks.
-            let (size, modified_at_ns, sha256, permissions) = match previous.entries.get(&path) {
-                Some(old)
-                    if old.size == metadata.len()
-                        && modified_at_ns(&metadata) == old.modified_at_ns
-                        && permissions_match(
-                            permissions_from_metadata(&metadata),
+            let stamp = hashes.as_ref().and_then(|_| FileStamp::new(&metadata));
+            let cached = hashes
+                .as_ref()
+                .and_then(|hashes| hashes.0.get(&path))
+                .filter(|(cached, _)| Some(*cached) == stamp);
+            let (size, modified_at_ns, sha256, permissions) =
+                match (cached, previous.entries.get(&path)) {
+                    (Some((stamp, hash)), _) => (
+                        stamp.size,
+                        modified_at_ns(&metadata),
+                        Cow::Owned(hash.clone()),
+                        permissions_from_metadata(&metadata),
+                    ),
+                    (_, Some(old))
+                        if old.size == metadata.len()
+                            && modified_at_ns(&metadata) == old.modified_at_ns
+                            && permissions_match(
+                                permissions_from_metadata(&metadata),
+                                old.permissions,
+                                unknown_permissions_match,
+                            ) =>
+                    {
+                        (
+                            old.size,
+                            old.modified_at_ns,
+                            Cow::Borrowed(old.sha256.as_str()),
                             old.permissions,
-                            unknown_permissions_match,
-                        ) =>
-                {
-                    (
-                        old.size,
-                        old.modified_at_ns,
-                        Cow::Borrowed(old.sha256.as_str()),
-                        old.permissions,
-                    )
-                }
-                _ => {
-                    if hash_buffer.is_empty() {
-                        hash_buffer.resize(HASH_BUFFER_SIZE, 0);
+                        )
                     }
-                    let (size, modified_at_ns, sha256, permissions) =
-                        hash_stable_file(entry.path(), &metadata, &mut hash_buffer)?;
-                    (size, modified_at_ns, Cow::Owned(sha256), permissions)
-                }
-            };
+                    _ => {
+                        if hash_buffer.is_empty() {
+                            hash_buffer.resize(HASH_BUFFER_SIZE, 0);
+                        }
+                        let (size, modified_at_ns, sha256, permissions) =
+                            hash_stable_file(entry.path(), &metadata, stamp, &mut hash_buffer)?;
+                        if let Some(stamp) = stamp
+                            && FileStamp::new(&fs::symlink_metadata(entry.path())?) != Some(stamp)
+                        {
+                            bail!(
+                                "local file changed while it was being scanned: {}",
+                                entry.path().display()
+                            );
+                        }
+                        (size, modified_at_ns, Cow::Owned(sha256), permissions)
+                    }
+                };
+            if let Some(stamp) = stamp {
+                next_hashes.insert(path.clone(), (stamp, sha256.to_string()));
+            }
             files.insert(
                 path,
                 DiscoveredFile {
@@ -411,6 +466,9 @@ fn discover_entries<'a>(
             );
         }
     }
+    if let Some(hashes) = hashes {
+        hashes.0 = next_hashes;
+    }
     Ok(DiscoveredEntries {
         files,
         directories,
@@ -421,6 +479,7 @@ fn discover_entries<'a>(
 fn hash_stable_file(
     path: &Path,
     expected_metadata: &fs::Metadata,
+    expected_stamp: Option<FileStamp>,
     buffer: &mut [u8],
 ) -> Result<(u64, u64, String, Option<u16>)> {
     let first_size = expected_metadata.len();
@@ -444,6 +503,7 @@ fn hash_stable_file(
             .with_context(|| format!("unable to inspect local file {}", path.display()))?;
         if after.len() == first_size
             && modified_at_ns(&after) == first_modified
+            && expected_stamp.is_none_or(|stamp| FileStamp::new(&after) == Some(stamp))
             && permissions_match(first_permissions, permissions_from_metadata(&after), false)
         {
             return Ok((

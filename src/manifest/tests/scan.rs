@@ -24,6 +24,33 @@ fn scanner_preserves_versions_for_unchanged_files() {
     assert!(!second.manifest_changed);
 }
 
+#[cfg(unix)]
+#[test]
+fn live_scan_does_not_reuse_hash_after_replacement_with_same_mtime_and_size() {
+    let temporary = TempDir::new().unwrap();
+    let file = temporary.path().join("file");
+    fs::write(&file, b"old").unwrap();
+    let modified = fs::metadata(&file).unwrap().modified().unwrap();
+    let share = ShareId([28; 32]);
+    let endpoint = SecretKey::from_bytes(&[29; 32]).public();
+    let mut hashes = ScanHashes::default();
+    let before = scan_live_manifest(temporary.path(), share, &endpoint, 1, &mut hashes).unwrap();
+    let replacement = temporary.path().join("replacement");
+    fs::write(&replacement, b"new").unwrap();
+    fs::File::open(&replacement)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    fs::rename(&replacement, &file).unwrap();
+    let after = scan_live_manifest(temporary.path(), share, &endpoint, 2, &mut hashes).unwrap();
+
+    assert_eq!(
+        before.entries["file"].modified_at_ns,
+        after.entries["file"].modified_at_ns
+    );
+    assert_ne!(before.entries["file"].sha256, after.entries["file"].sha256);
+}
+
 #[test]
 fn scanner_assigns_file_versions_in_manifest_path_order() {
     let temporary = TempDir::new().unwrap();

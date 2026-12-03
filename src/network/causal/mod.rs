@@ -1,19 +1,40 @@
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+
+use crate::manifest::{Manifest, current_time_ms, scan_live_manifest};
 
 use super::state::{ActiveShare, update_runtime};
 
 mod access;
 mod exchange;
 mod materialize;
+mod objects;
 mod progress;
 mod replica;
 
 pub(super) use exchange::{Role, synchronize};
+pub(super) use objects::{ObjectChecks, run_audits};
 pub(super) use replica::resolve;
 
 pub(super) const VERSION: u16 = 2;
+
+fn read_causal_tree(share: &ActiveShare, root: &Path) -> Result<Manifest> {
+    let mut hashes = share
+        .causal_scan_hashes
+        .lock()
+        .map_err(|_| anyhow!("causal scan cache lock was poisoned"))?;
+    scan_live_manifest(
+        root,
+        share.share_id,
+        &share.local_endpoint_id,
+        current_time_ms(),
+        &mut hashes,
+    )
+}
 
 pub(super) fn scan_locked(share: &Arc<ActiveShare>) -> Result<usize> {
     let mut store = share.paths.load_causal(share.share_id)?;
@@ -29,12 +50,16 @@ pub(super) fn scan_locked(share: &Arc<ActiveShare>) -> Result<usize> {
     };
     if let Ok(_exclusive) = share.causal_object_gate.try_write()
         && share.causal_objects_dirty.swap(false, Ordering::AcqRel)
-        && let Err(error) = share
-            .paths
-            .prune_objects(share.share_id, &store.state.files()?)
     {
-        share.causal_objects_dirty.store(true, Ordering::Release);
-        return Err(error);
+        let files = store.state.files()?;
+        if let Err(error) = share
+            .paths
+            .prune_objects(share.share_id, &files)
+            .and_then(|()| share.causal_object_checks.retain(&files))
+        {
+            share.causal_objects_dirty.store(true, Ordering::Release);
+            return Err(error);
+        }
     }
     Ok(changes)
 }
