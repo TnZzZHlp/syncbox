@@ -7,7 +7,38 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::types::{ShareConfig, validate_share_name};
+use crate::{
+    storage::DataPaths,
+    types::{ShareConfig, validate_share_name},
+};
+
+pub fn ensure_directory_isolated_from_data_root(
+    paths: &DataPaths,
+    local_directory: &Path,
+) -> Result<()> {
+    let data_root = canonical_or_projected_path(paths.root()).with_context(|| {
+        format!(
+            "unable to normalize Syncbox application data directory {}",
+            paths.root().display()
+        )
+    })?;
+    if local_directory.starts_with(&data_root) || data_root.starts_with(local_directory) {
+        bail!(
+            "local directory {} overlaps the Syncbox application data directory {}; choose a different shared directory",
+            local_directory.display(),
+            data_root.display()
+        );
+    }
+    if let Some(authority) = paths.control_root() {
+        let authority = canonical_or_projected_path(authority)?;
+        if local_directory.starts_with(&authority) || authority.starts_with(local_directory) {
+            bail!(
+                "local directory overlaps SYNCBOX_CONTROL_DIR; choose a different shared directory"
+            );
+        }
+    }
+    Ok(())
+}
 
 pub fn canonical_or_projected_path(path: &Path) -> Result<PathBuf> {
     let absolute = if path.is_absolute() {

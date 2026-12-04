@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use iroh::{Endpoint, EndpointId};
-use rand::RngExt as _;
-use tokio::{io::AsyncWriteExt as _, time::timeout};
 use tracing::info;
 
 use crate::{
@@ -13,22 +11,19 @@ use crate::{
 };
 
 use super::{
-    HANDSHAKE_TIMEOUT,
-    auth::{make_client_hello, read_server_hello, validate_server_hello},
+    auth::authenticate_client_stream,
     causal::{self, Role},
-    io::{IO_IDLE_TIMEOUT, ProgressIo},
+    io::{PROGRESS_INTERVAL, finish_client_stream, send_while, write_json},
     maintenance::{SessionMode, start_client_session},
+    multipath::{self, ChunkSourceKind, Session},
     peer_directory::{advertised_peers, merge_peer_hints_locked, observe_authenticated_peer},
     run_blocking,
     scheduling::PeerSyncOutcome,
     state::{ActiveShare, scan_and_save, update_runtime},
-    transfer::{
-        FileReuse, apply_validated_remote_staged_transfer, make_transfer_request,
-        receive_download_chunks, send_upload_chunks,
-    },
+    transfer::{FileReuse, apply_validated_remote_staged_transfer, make_transfer_request},
     wire::{
-        ManifestMessage, SyncRequest, SyncResponse, TransferReady, TransferResponse,
-        read_json_frame, validate_manifest_message, validate_sync_response,
+        MAX_CONTROL_FRAME_BYTES, ManifestMessage, SyncRequest, SyncResponse, TransferReady,
+        TransferResponse, read_json_frame, validate_manifest_message, validate_sync_response,
         validate_transfer_ready, validate_transfer_response, write_json_frame,
     },
 };
@@ -52,32 +47,21 @@ pub async fn sync_with_peer(
         .connections
         .open_stream(endpoint, expected_peer)
         .await?;
-    let mut send = ProgressIo::new(send, IO_IDLE_TIMEOUT);
-    let mut recv = ProgressIo::new(recv, IO_IDLE_TIMEOUT);
     info!(
         share_id = %share.share_id,
         peer_endpoint_id = %expected_peer,
         "connected to peer"
     );
-    let nonce: [u8; 32] = rand::rng().random();
-    let client_hello = make_client_hello(&config, &share.local_endpoint_id, &expected_peer, nonce);
-    let server_hello = timeout(HANDSHAKE_TIMEOUT, async {
-        send.write_all(&client_hello)
-            .await
-            .context("unable to send sync authentication")?;
-        read_server_hello(&mut recv).await
-    })
-    .await
-    .context("timed out waiting for peer authentication")??;
-    validate_server_hello(
-        &server_hello,
-        &config,
-        &share.local_endpoint_id,
-        &expected_peer,
-        nonce,
-    )?;
+    let (mut send, mut recv) =
+        authenticate_client_stream(&config, share.local_endpoint_id, expected_peer, send, recv)
+            .await?;
+    let session = Session {
+        endpoint,
+        share,
+        connection: &connection,
+    };
     if config.causal {
-        frame::write_json(
+        write_json(
             &mut send,
             &SessionMode::Causal {
                 version: causal::VERSION,
@@ -85,19 +69,14 @@ pub async fn sync_with_peer(
             1024,
         )
         .await?;
-        let result =
-            causal::synchronize(share, &connection, &mut send, &mut recv, Role::Client).await?;
-        send.inner_mut()
-            .finish()
-            .context("unable to finish causal synchronization")?;
+        let result = causal::synchronize(session, &mut send, &mut recv, Role::Client).await?;
+        finish_client_stream(&mut send, &mut recv).await?;
         return Ok(result);
     }
     let ready = start_client_session(share, expected_peer, &mut send, &mut recv).await?;
     observe_authenticated_peer(share, &connection).await?;
     if !ready {
-        send.inner_mut()
-            .finish()
-            .context("unable to finish P2P control stream")?;
+        finish_client_stream(&mut send, &mut recv).await?;
         return Ok(PeerSyncOutcome {
             pending_downloads: 0,
             pending_updates: 1,
@@ -125,6 +104,7 @@ pub async fn sync_with_peer(
             share_id: share.share_id,
             manifest_digest: outbound_digest,
             known_peers,
+            direct_addrs: multipath::direct_addrs(endpoint),
         },
     )
     .await?;
@@ -146,9 +126,7 @@ pub async fn sync_with_peer(
                 run_blocking(|| scan_and_save(share, &updated_config))?;
             }
         }
-        send.inner_mut()
-            .finish()
-            .context("unable to finish unchanged sync stream")?;
+        finish_client_stream(&mut send, &mut recv).await?;
         info!(
             share_id = %share.share_id,
             peer_endpoint_id = %expected_peer,
@@ -211,20 +189,18 @@ pub async fn sync_with_peer(
         "prepared transfer request"
     );
     write_json_frame(&mut send, &transfer).await?;
-    let ready: TransferReady = read_json_frame(&mut recv).await?;
+    let ready: TransferReady =
+        frame::read_json_with_progress(&mut recv, MAX_CONTROL_FRAME_BYTES).await?;
     validate_transfer_ready(&ready, share.share_id, &transfer.uploads)?;
-    send_upload_chunks(
-        share,
-        expected_peer,
-        &transfer.uploads,
-        &ready.uploads,
+    send_while(
         &mut send,
+        PROGRESS_INTERVAL,
+        session.upload_batch(&response.direct_addrs, ready.batch, &ready.uploads),
     )
     .await?;
-    send.inner_mut()
-        .finish()
-        .context("unable to finish upload stream")?;
-    let final_response: TransferResponse = read_json_frame(&mut recv).await?;
+    write_json(&mut send, &true, 1024).await?;
+    let final_response: TransferResponse =
+        frame::read_json_with_progress(&mut recv, MAX_CONTROL_FRAME_BYTES).await?;
     let validated_remote = validate_transfer_response(
         &final_response,
         share.share_id,
@@ -237,10 +213,16 @@ pub async fn sync_with_peer(
         downloads = final_response.files.len(),
         "received transfer response"
     );
-    let applied = {
-        let _receive_lock = share.receive_lock.lock().await;
-        let completed =
-            receive_download_chunks(share, expected_peer, &final_response.files, &mut recv).await?;
+    let applied = send_while(&mut send, PROGRESS_INTERVAL, async {
+        let (receive, completed) = session
+            .download_batch(
+                &response.direct_addrs,
+                final_response.batch,
+                &final_response.files,
+                ChunkSourceKind::Manifest,
+                Arc::clone(&share.receive_lock).lock_owned().await,
+            )
+            .await?;
         let _operation_lock = share.operation_lock.lock().await;
         let file_reuse = if outbound_snapshot.is_some() {
             FileReuse::VerifyLocalContent
@@ -250,6 +232,7 @@ pub async fn sync_with_peer(
         let applied = run_blocking(|| {
             apply_validated_remote_staged_transfer(share, validated_remote, &completed, file_reuse)
         })?;
+        drop(receive);
         if applied.applied_records > 0 {
             update_runtime(share, |status, now_ms| {
                 status.last_remote_update_at_ms = Some(now_ms);
@@ -274,8 +257,11 @@ pub async fn sync_with_peer(
             unsupported_items = applied.unsupported_items,
             "applied peer transfer"
         );
-        applied
-    };
+        Ok(applied)
+    })
+    .await?;
+    write_json(&mut send, &true, 1024).await?;
+    finish_client_stream(&mut send, &mut recv).await?;
     info!(
         share_id = %share.share_id,
         peer_endpoint_id = %expected_peer,

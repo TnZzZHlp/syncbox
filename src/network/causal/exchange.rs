@@ -1,26 +1,27 @@
 use std::{
     collections::{BTreeSet, VecDeque},
     fs::{self, File},
+    net::SocketAddr,
     sync::{Arc, atomic::Ordering},
 };
 
 use anyhow::{Result, ensure};
 use iroh::{EndpointId, endpoint::Connection};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::{frame, manifest::causal::State};
 
 use crate::network::{
     batch::TransferBatch,
-    io::{RecvStream, SendStream},
+    io::{RecvStream, SendStream, write_json},
+    multipath::{self, BatchId, ChunkSourceKind, Session},
     peer_directory::{
         advertised_peers, merge_peer_hints_locked, observe_authenticated_peer_locked,
     },
     scheduling::PeerSyncOutcome,
     state::{ActiveShare, update_runtime},
-    transfer::{
-        partial_size, receive_file_chunks_unverified, send_file_chunks_from, verify_partial,
-    },
+    transfer::partial_size,
     wire::{
         MAX_CONTROL_FRAME_BYTES, TransferFile, validate_transfer_file_shapes, validate_wire_peers,
     },
@@ -37,6 +38,7 @@ struct Hello {
     ready: bool,
     digest: [u8; 32],
     peers: Vec<String>,
+    direct_addrs: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Copy)]
@@ -46,22 +48,31 @@ pub(in crate::network) enum Role {
 }
 
 pub(in crate::network) async fn synchronize(
-    share: &Arc<ActiveShare>,
-    connection: &Connection,
+    session: Session<'_>,
     send: &mut SendStream,
     recv: &mut RecvStream,
     role: Role,
 ) -> Result<PeerSyncOutcome> {
+    let Session {
+        endpoint,
+        share,
+        connection,
+    } = session;
     let peer = connection.remote_id();
     let ((_pin, local, local_ready, local_digest), remote_hello) =
         progress::ordered(send, recv, HELLO_BYTES, role, async {
             let pin = share.causal_object_gate.read().await;
-            let (state, hello) = prepare_hello(share, connection).await?;
+            let (state, hello) =
+                prepare_hello(share, connection, multipath::direct_addrs(endpoint)).await?;
             Ok(((pin, state, hello.ready, hello.digest), hello))
         })
         .await?;
     validate_wire_peers(&remote_hello.peers)?;
+    multipath::validate_direct_addrs(&remote_hello.direct_addrs)?;
     let both_unready = !local_ready && !remote_hello.ready;
+    if both_unready {
+        warn!(share_id = %share.share_id, %peer, "neither replica is ready; waiting for a ready peer (for a newly migrated share, start its original creator)");
+    }
     if both_unready || (local_ready && remote_hello.ready && local_digest == remote_hello.digest) {
         let operation = Arc::clone(&share.operation_lock).lock_owned().await;
         let share = Arc::clone(share);
@@ -79,12 +90,12 @@ pub(in crate::network) async fn synchronize(
     share.causal_objects_dirty.store(true, Ordering::Release);
     match role {
         Role::Client => {
-            fetch_objects(share, peer, &remote, &remote_hello, local_ready, send, recv).await?;
+            fetch_objects(session, &remote, &remote_hello, local_ready, send, recv).await?;
             serve_objects(share, peer, &local, send, recv).await?;
         }
         Role::Server => {
             serve_objects(share, peer, &local, send, recv).await?;
-            fetch_objects(share, peer, &remote, &remote_hello, local_ready, send, recv).await?;
+            fetch_objects(session, &remote, &remote_hello, local_ready, send, recv).await?;
         }
     }
     let (pending_downloads, acknowledged) =
@@ -106,6 +117,7 @@ pub(in crate::network) async fn synchronize(
 async fn prepare_hello(
     share: &Arc<ActiveShare>,
     connection: &Connection,
+    direct_addrs: Vec<SocketAddr>,
 ) -> Result<(State, Hello)> {
     let operation = Arc::clone(&share.operation_lock).lock_owned().await;
     let share = Arc::clone(share);
@@ -134,6 +146,7 @@ async fn prepare_hello(
             ready,
             digest: state.digest()?,
             peers: advertised_peers(&share, connection.remote_id())?,
+            direct_addrs,
         };
         Ok((state, hello))
     })
@@ -177,12 +190,12 @@ async fn exchange_states(
 ) -> Result<State> {
     match role {
         Role::Client => {
-            frame::write_json(send, local, MAX_CONTROL_FRAME_BYTES).await?;
+            write_json(send, local, MAX_CONTROL_FRAME_BYTES).await?;
             frame::read_json(recv, MAX_CONTROL_FRAME_BYTES).await
         }
         Role::Server => {
             let remote = frame::read_json(recv, MAX_CONTROL_FRAME_BYTES).await?;
-            frame::write_json(send, local, MAX_CONTROL_FRAME_BYTES).await?;
+            write_json(send, local, MAX_CONTROL_FRAME_BYTES).await?;
             Ok(remote)
         }
     }
@@ -229,14 +242,14 @@ async fn plan_inventory(
 }
 
 async fn fetch_objects(
-    share: &Arc<ActiveShare>,
-    peer: EndpointId,
+    session: Session<'_>,
     remote: &Arc<State>,
     hello: &Hello,
     local_ready: bool,
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> Result<()> {
+    let share = session.share;
     let mut files = progress::send_while(
         send,
         progress::INTERVAL,
@@ -255,19 +268,26 @@ async fn fetch_objects(
         })
         .await?;
         files = remaining;
-        frame::write_json(send, &request, REQUEST_BYTES).await?;
+        write_json(send, &request, REQUEST_BYTES).await?;
         if request.is_empty() {
             return Ok(());
         }
-        let completed = receive_file_chunks_unverified(share, peer, &request, recv).await?;
+        let batch: BatchId = frame::read_json_with_progress(recv, HELLO_BYTES).await?;
         let share = Arc::clone(share);
         progress::send_while(send, progress::INTERVAL, async move {
+            let (receive, completed) = session
+                .download_batch(
+                    &hello.direct_addrs,
+                    batch,
+                    &request,
+                    ChunkSourceKind::CausalObject,
+                    receive,
+                )
+                .await?;
             tokio::task::spawn_blocking(move || {
                 let _receive = receive;
-                let mut buffer = Vec::new();
                 for complete in completed {
                     let file = complete.file;
-                    verify_partial(&complete.staged_path, &file, &mut buffer)?;
                     if !share
                         .causal_object_checks
                         .has(&share, &file.sha256, file.size)?
@@ -286,6 +306,7 @@ async fn fetch_objects(
             .await?
         })
         .await?;
+        write_json(send, &true, HELLO_BYTES).await?;
     }
 }
 
@@ -348,6 +369,14 @@ async fn serve_objects(
                 "peer requested an unknown or duplicate content object"
             );
         }
-        send_file_chunks_from(share, &root, peer, &request, send).await?;
+        let grant =
+            share
+                .chunk_grants
+                .pull(peer, ChunkSourceKind::CausalObject, root.clone(), &request)?;
+        write_json(send, &grant.id, HELLO_BYTES).await?;
+        ensure!(
+            frame::read_json_with_progress::<_, bool>(recv, HELLO_BYTES).await?,
+            "peer did not complete its object batch"
+        );
     }
 }

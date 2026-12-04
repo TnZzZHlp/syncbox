@@ -23,8 +23,7 @@ use iroh::{
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use tokio::{
-    io::AsyncWriteExt as _,
-    sync::{Mutex, Notify, Semaphore},
+    sync::{Mutex, Notify},
     time::timeout,
 };
 
@@ -36,15 +35,12 @@ use crate::{
 
 use super::*;
 use crate::{
-    chunk::MAX_CHUNK_BYTES,
     manifest::{MANIFEST_FORMAT_VERSION, Manifest, ManifestEntry, SymlinkEntry},
     network::{
         auth::*,
         batch::{MAX_TRANSFER_BATCH_BYTES, MAX_TRANSFER_FILES},
         client::*,
         incoming::*,
-        io::IO_IDLE_TIMEOUT,
-        io::ProgressIo,
         lifecycle::*,
         registry::*,
         scheduling::*,
@@ -59,7 +55,6 @@ use crate::{
     },
 };
 
-mod auth;
 mod causal;
 mod connection_cache;
 mod download_rates;
@@ -67,6 +62,8 @@ mod lifecycle;
 mod local;
 #[cfg(unix)]
 mod maintenance;
+mod migration;
+mod multipath;
 mod peer_directory;
 mod peer_sessions;
 mod scheduling;
@@ -75,7 +72,7 @@ mod transfer;
 mod transport;
 mod wire;
 
-fn config() -> (ShareConfig, EndpointId, EndpointId) {
+pub(super) fn config() -> (ShareConfig, EndpointId, EndpointId) {
     let client = SecretKey::from_bytes(&[1; 32]).public();
     let server = SecretKey::from_bytes(&[2; 32]).public();
     (
@@ -97,7 +94,11 @@ fn config() -> (ShareConfig, EndpointId, EndpointId) {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn active_share(root: &Path, manifest: Manifest, endpoint: EndpointId) -> Arc<ActiveShare> {
+pub(super) fn active_share(
+    root: &Path,
+    manifest: Manifest,
+    endpoint: EndpointId,
+) -> Arc<ActiveShare> {
     let paths = DataPaths::from_root(root.parent().unwrap().join("state"));
     let config = ShareConfig {
         format_version: FORMAT_VERSION,
@@ -125,6 +126,8 @@ fn active_share(root: &Path, manifest: Manifest, endpoint: EndpointId) -> Arc<Ac
         share_id: manifest.share_id,
         config: Arc::new(RwLock::new(config)),
         receive_lock: Arc::new(Mutex::new(())),
+        chunk_grants: Arc::default(),
+        chunk_path_reports: Arc::default(),
         operation_lock: Arc::new(Mutex::new(())),
         causal_object_gate: Arc::new(tokio::sync::RwLock::new(())),
         causal_objects_dirty: Arc::new(AtomicBool::new(true)),

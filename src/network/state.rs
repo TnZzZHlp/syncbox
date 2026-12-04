@@ -37,6 +37,9 @@ pub struct ActiveShare {
     pub(crate) share_id: ShareId,
     pub(crate) config: Arc<RwLock<ShareConfig>>,
     pub(crate) receive_lock: Arc<Mutex<()>>,
+    pub(super) chunk_grants: Arc<super::multipath::Grants>,
+    #[cfg(test)]
+    pub(super) chunk_path_reports: Arc<std::sync::Mutex<Vec<Vec<u64>>>>,
     pub(crate) operation_lock: Arc<Mutex<()>>,
     pub(super) causal_object_gate: Arc<tokio::sync::RwLock<()>>,
     pub(super) causal_objects_dirty: Arc<AtomicBool>,

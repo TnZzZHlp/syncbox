@@ -57,6 +57,61 @@ fn init_and_status_keep_state_outside_the_shared_directory() {
 }
 
 #[test]
+fn run_upgrades_legacy_in_place_but_inspection_does_not() {
+    let temporary = TempDir::new().unwrap();
+    let data = temporary.path().join("data");
+    let shared = temporary.path().join("shared");
+    let command = || {
+        let mut command = syncbox();
+        command
+            .env("SYNCBOX_DATA_DIR", &data)
+            .env_remove("SYNCBOX_CONTROL_DIR");
+        command
+    };
+    command()
+        .args(["init", "--legacy", shared.to_str().unwrap()])
+        .assert()
+        .success();
+    fs::write(shared.join("local"), b"legacy file").unwrap();
+    #[cfg(unix)]
+    {
+        fs::write(temporary.path().join("outside"), b"outside content").unwrap();
+        std::os::unix::fs::symlink("../outside", shared.join("link")).unwrap();
+    }
+    let share = fs::read_dir(data.join("shares"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let share_id = share.file_name();
+    let share_id = share_id.to_str().unwrap();
+    let config = share.path().join("config.json");
+    let original = fs::read(&config).unwrap();
+    command().args(["status", share_id]).assert().success();
+    command().args(["ticket", share_id]).assert().success();
+    assert!(fs::read(&config).unwrap() == original);
+    assert!(!share.path().join("objects").exists());
+
+    command()
+        .args(["run", share_id, "--once"])
+        .assert()
+        .success();
+    let updated: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert_eq!(updated["causal"], true);
+    assert_eq!(updated["share_id"], share_id);
+    assert_eq!(
+        fs::read_dir(share.path().join("objects")).unwrap().count(),
+        1
+    );
+    assert_eq!(fs::read(shared.join("local")).unwrap(), b"legacy file");
+    #[cfg(unix)]
+    assert_eq!(
+        fs::read_link(shared.join("link")).unwrap(),
+        std::path::Path::new("../outside")
+    );
+}
+
+#[test]
 fn maintenance_accepts_the_complete_p2p_roster() {
     let temporary = TempDir::new().unwrap();
     let data = temporary.path().join("data");

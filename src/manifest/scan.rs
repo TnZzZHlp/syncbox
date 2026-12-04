@@ -19,7 +19,7 @@ use crate::types::{ClockState, FileStamp, ShareId};
 #[cfg(not(windows))]
 use super::model::validate_symlink_target;
 use super::{
-    LEGACY_MANIFEST_FORMAT_VERSION, MANIFEST_FORMAT_VERSION, MAX_MANIFEST_ENTRIES,
+    LEGACY_MANIFEST_FORMAT_VERSION, LocalRoot, MANIFEST_FORMAT_VERSION, MAX_MANIFEST_ENTRIES,
     model::{DirectoryEntry, Manifest, ManifestEntry, SymlinkEntry, Tombstone},
     path::relative_manifest_path,
 };
@@ -72,12 +72,17 @@ pub fn scan_live_manifest(
     hashes: &mut ScanHashes,
 ) -> Result<Manifest> {
     let empty = Manifest::empty(share, now_ms);
-    let cache = cfg!(unix).then_some(hashes);
-    Ok(
-        scan_after_validation(root, &empty, ClockState::new(), endpoint, now_ms, cache)?
-            .manifest
-            .into_owned(),
-    )
+    let source = LocalRoot::open(root)?;
+    Ok(scan_after_validation(
+        root,
+        &empty,
+        ClockState::new(),
+        endpoint,
+        now_ms,
+        Some((&source, hashes)),
+    )?
+    .manifest
+    .into_owned())
 }
 
 pub fn scan_manifest_cached_after_validation<'a>(
@@ -96,12 +101,12 @@ fn scan_after_validation<'a>(
     mut clock: ClockState,
     endpoint_id: &EndpointId,
     now_ms: u64,
-    hashes: Option<&mut ScanHashes>,
+    live: Option<(&LocalRoot, &mut ScanHashes)>,
 ) -> Result<ScanResult<Cow<'a, Manifest>>> {
     clock.validate()?;
     // Windows manifests have no POSIX permissions; only legacy manifests should synthesize them.
     let unknown_permissions_match = previous.format_version != LEGACY_MANIFEST_FORMAT_VERSION;
-    let discovered = discover_entries(root, previous, unknown_permissions_match, hashes)?;
+    let discovered = discover_entries(root, previous, unknown_permissions_match, live)?;
     if discovered.matches_previous(previous, unknown_permissions_match) {
         return Ok(ScanResult {
             manifest: Cow::Borrowed(previous),
@@ -333,8 +338,11 @@ fn discover_entries<'a>(
     root: &Path,
     previous: &'a Manifest,
     unknown_permissions_match: bool,
-    hashes: Option<&mut ScanHashes>,
+    live: Option<(&LocalRoot, &mut ScanHashes)>,
 ) -> Result<DiscoveredEntries<'a>> {
+    let (source, hashes) = live.map_or((None, None), |(source, hashes)| {
+        (Some(source), cfg!(unix).then_some(hashes))
+    });
     let metadata = fs::metadata(root)
         .with_context(|| format!("unable to inspect local directory {}", root.display()))?;
     if !metadata.is_dir() {
@@ -349,7 +357,10 @@ fn discover_entries<'a>(
     let mut symlinks = BTreeMap::new();
     let mut hash_buffer = Vec::new();
     let mut next_hashes = BTreeMap::new();
-    for entry in WalkDir::new(root).follow_links(false) {
+    for entry in WalkDir::new(root)
+        .follow_root_links(source.is_none())
+        .follow_links(false)
+    {
         let entry =
             entry.with_context(|| format!("unable to scan local directory {}", root.display()))?;
         if entry.path() == root {
@@ -439,8 +450,17 @@ fn discover_entries<'a>(
                         if hash_buffer.is_empty() {
                             hash_buffer.resize(HASH_BUFFER_SIZE, 0);
                         }
-                        let (size, modified_at_ns, sha256, permissions) =
-                            hash_stable_file(entry.path(), &metadata, stamp, &mut hash_buffer)?;
+                        let open = || match source {
+                            Some(source) => source.open_file(&path),
+                            None => Ok(File::open(entry.path())?),
+                        };
+                        let (size, modified_at_ns, sha256, permissions) = hash_stable_file(
+                            entry.path(),
+                            &metadata,
+                            stamp,
+                            &mut hash_buffer,
+                            open,
+                        )?;
                         if let Some(stamp) = stamp
                             && FileStamp::new(&fs::symlink_metadata(entry.path())?) != Some(stamp)
                         {
@@ -481,13 +501,14 @@ fn hash_stable_file(
     expected_metadata: &fs::Metadata,
     expected_stamp: Option<FileStamp>,
     buffer: &mut [u8],
+    open: impl Fn() -> Result<File>,
 ) -> Result<(u64, u64, String, Option<u16>)> {
     let first_size = expected_metadata.len();
     let first_modified = modified_at_ns(expected_metadata);
     let first_permissions = permissions_from_metadata(expected_metadata);
     for _ in 0..3 {
-        let mut file = File::open(path)
-            .with_context(|| format!("unable to open local file {}", path.display()))?;
+        let mut file =
+            open().with_context(|| format!("unable to open local file {}", path.display()))?;
         let mut hasher = Sha256::new();
         loop {
             let count = file

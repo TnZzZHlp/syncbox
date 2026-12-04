@@ -15,10 +15,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     identity,
-    manifest::{
-        MAX_MANIFEST_ENTRIES, Manifest, current_time_ms, scan_manifest,
-        scan_manifest_cached_after_validation,
-    },
+    manifest::{MAX_MANIFEST_ENTRIES, Manifest, current_time_ms, scan_manifest},
     network,
     storage::{DataPaths, MANIFEST_MAX_BYTES},
     ticket::ShareTicket,
@@ -29,7 +26,7 @@ use crate::{
 };
 
 mod conflicts;
-mod directory;
+pub(crate) mod directory;
 mod maintenance;
 mod peers;
 mod status;
@@ -40,8 +37,7 @@ pub use peers::{PeerDetails, PeersReport, SharePeers};
 pub use status::{STATUS_HEARTBEAT_STALE_MS, ShareStatus, StatusReport};
 
 use directory::{
-    canonical_or_projected_path, config_directory, determine_share_name, normalize_local_directory,
-    path_to_config_string,
+    config_directory, determine_share_name, normalize_local_directory, path_to_config_string,
 };
 use status::{
     RuntimeAssessment, StatusDetails, format_timestamp, process_alive, unsupported_symlink_count,
@@ -262,7 +258,6 @@ impl App {
     }
 
     pub async fn run(&self, selector: Option<&str>, once: bool) -> Result<RunCommandResult> {
-        let registry_lock = self.paths.acquire_registry_lock()?;
         let share_ids = match selector {
             Some(selector) => vec![self.resolve_share_selector(selector)?],
             None => self.paths.list_share_ids()?,
@@ -277,31 +272,10 @@ impl App {
             let config = self.paths.load_config(*share_id)?;
             self.ensure_directory_isolated_from_data_root(&config_directory(&config)?)?;
         }
-        let Some(_device_lock) = self.paths.try_acquire_device_run_lock()? else {
-            bail!("syncbox run is already active for this device");
-        };
-        let mut ordered_share_ids = share_ids;
-        ordered_share_ids.sort_unstable();
-        let mut share_locks = Vec::with_capacity(ordered_share_ids.len());
-        for share_id in &ordered_share_ids {
-            let Some(lock) = self.paths.try_acquire_share_lock(*share_id)? else {
-                bail!("share {share_id} is already in use by another Syncbox process");
-            };
-            share_locks.push(lock);
-        }
-        drop(registry_lock);
         let identity = identity::load_or_create(&self.paths)?;
-        network::run(
-            self.paths.clone(),
-            identity,
-            ordered_share_ids.clone(),
-            once,
-        )
-        .await?;
-        drop(share_locks);
-        Ok(RunCommandResult {
-            shares_started: ordered_share_ids.len(),
-        })
+        let shares_started = share_ids.len();
+        network::run(self.paths.clone(), identity, share_ids, once).await?;
+        Ok(RunCommandResult { shares_started })
     }
 
     pub fn remove(&self, selector: &str) -> Result<RemoveCommandResult> {
@@ -325,72 +299,35 @@ impl App {
     }
 
     pub fn scan(&self, selector: &str) -> Result<ScanCommandResult> {
+        let _registry_lock = self.paths.acquire_registry_lock()?;
         let share_id = self.resolve_share_selector(selector)?;
         let Some(_share_lock) = self.paths.try_acquire_share_lock(share_id)? else {
             bail!("share {share_id} is currently in use by syncbox run");
         };
         let config = self.paths.load_config(share_id)?;
+        self.ensure_directory_isolated_from_data_root(&config_directory(&config)?)?;
+        let _control_lock = if self.paths.control_root().is_some() {
+            self.validate_control_root()?;
+            Some(self.paths.acquire_control_lock(share_id)?)
+        } else {
+            None
+        };
         if config.managed || self.paths.load_management(share_id)?.is_some() {
             bail!("managed shares must scan through syncbox run");
         }
-        if !config.initial_sync_complete {
+        if config.causal && !config.initial_sync_complete {
             bail!(
                 "share {share_id} has not received its first remote manifest; run syncbox run first"
             );
         }
         let identity = identity::load_or_create(&self.paths)?;
-        let root = config_directory(&config)?;
-        self.ensure_directory_isolated_from_data_root(&root)?;
-        if config.causal {
-            let (changed, files) =
-                network::scan_causal_offline(&self.paths, share_id, identity.endpoint_id())?;
-            return Ok(ScanCommandResult {
-                share_id,
-                files,
-                tombstones: 0,
-                changed: changed > 0,
-            });
-        }
-        let manifest = self.paths.load_manifest(share_id)?;
-        if manifest.management_epoch.is_some() {
-            bail!("checkpoint manifest requires its P2P control state");
-        }
-        let clock = self.paths.load_clock(share_id)?;
-        let now_ms = current_time_ms();
-        let scanned = scan_manifest_cached_after_validation(
-            &root,
-            &manifest,
-            clock,
-            &identity.endpoint_id(),
-            now_ms,
-        )?;
-        if scanned.changes > 0 {
-            self.paths.save_clock(share_id, &scanned.clock)?;
-        }
-        if scanned.manifest_changed {
-            self.paths.save_manifest(&scanned.manifest)?;
-        }
-
-        let mut runtime = self
-            .paths
-            .load_runtime_status(share_id)?
-            .unwrap_or_else(|| RuntimeStatus::stopped(now_ms));
-        runtime.last_scan_at_ms = Some(now_ms);
-        runtime.scan_error = None;
-        runtime.heartbeat_at_ms = now_ms;
-        if scanned.changes > 0 {
-            runtime.pending_updates = scanned.changes;
-        }
-        if runtime.process_id == 0 {
-            runtime.state = RuntimeState::Stopped;
-        }
-        self.paths.save_runtime_status(share_id, &runtime)?;
-
+        let (changed, files) =
+            network::scan_causal_offline(&self.paths, share_id, identity.endpoint_id())?;
         Ok(ScanCommandResult {
             share_id,
-            files: scanned.files,
-            tombstones: scanned.tombstones,
-            changed: scanned.changed,
+            files,
+            tombstones: 0,
+            changed: changed > 0 || !config.causal,
         })
     }
 
@@ -619,30 +556,7 @@ impl App {
     }
 
     fn ensure_directory_isolated_from_data_root(&self, local_directory: &Path) -> Result<()> {
-        // Resolve existing ancestors without creating application state. This prevents a data
-        // directory configured inside a prospective share from ever being created there.
-        let data_root = canonical_or_projected_path(self.paths.root()).with_context(|| {
-            format!(
-                "unable to normalize Syncbox application data directory {}",
-                self.paths.root().display()
-            )
-        })?;
-        if local_directory.starts_with(&data_root) || data_root.starts_with(local_directory) {
-            bail!(
-                "local directory {} overlaps the Syncbox application data directory {}; choose a different shared directory",
-                local_directory.display(),
-                data_root.display()
-            );
-        }
-        if let Some(authority) = self.paths.control_root() {
-            let authority = canonical_or_projected_path(authority)?;
-            if local_directory.starts_with(&authority) || authority.starts_with(local_directory) {
-                bail!(
-                    "local directory overlaps SYNCBOX_CONTROL_DIR; choose a different shared directory"
-                );
-            }
-        }
-        Ok(())
+        directory::ensure_directory_isolated_from_data_root(&self.paths, local_directory)
     }
 
     fn new_unused_share_identity(&self) -> Result<ShareIdentity> {

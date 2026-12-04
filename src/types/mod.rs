@@ -15,7 +15,7 @@ pub(crate) const MAX_KNOWN_PEERS: usize = 256;
 const PEER_EXPIRY_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 pub const FORMAT_VERSION: u16 = 1;
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 /// `ShareTickets` only carry credentials and peer addresses. Their version remains stable across
 /// wire-protocol upgrades so an existing ticket can still be used after both peers upgrade.
 pub const TICKET_PROTOCOL_VERSION: u16 = 1;

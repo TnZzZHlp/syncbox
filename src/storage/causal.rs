@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -14,7 +14,7 @@ use crate::{
         Manifest,
         causal::{MAX_STATE_BYTES, State},
     },
-    types::ShareId,
+    types::{ShareConfig, ShareId},
 };
 
 use super::{
@@ -62,7 +62,7 @@ const STORE_LIMIT: u64 = 3 * MAX_STATE_BYTES as u64 + PROJECTION_MAX_BYTES + SMA
 const PARENT_MODES_LIMIT: u64 = 16 * 1024 * 1024;
 
 impl CausalStore {
-    pub(super) fn new(share: ShareId, ready: bool) -> Self {
+    pub(crate) fn new(share: ShareId, ready: bool) -> Self {
         Self {
             format: 1,
             writer: ShareId::random(),
@@ -114,6 +114,73 @@ impl DataPaths {
 
     pub(crate) fn save_causal(&self, share: ShareId, store: &CausalStore) -> Result<()> {
         store.write_to(share, &self.share_path(share, Some("causal.json")))
+    }
+
+    pub(crate) fn prepare_migration_objects(&self, share: ShareId) -> Result<()> {
+        for directory in [self.shares_dir(), self.share_dir(share)] {
+            ensure!(
+                fs::symlink_metadata(&directory)?.is_dir(),
+                "invalid private share directory {}",
+                directory.display()
+            );
+        }
+        let root = self.object_root(share);
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) => ensure!(metadata.is_dir(), "invalid private object directory"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        create_secure_dir(&root)
+    }
+
+    pub(crate) fn commit_causal_migration(
+        &self,
+        config: &ShareConfig,
+        store: &CausalStore,
+        projection: Option<&Manifest>,
+    ) -> Result<()> {
+        let share = config.share_id;
+        let staged = self.share_path(share, Some("migration-manifest.json"));
+        let prepare = (|| {
+            self.save_causal(share, store)?;
+            if let Some(manifest) = projection {
+                manifest.validate(share)?;
+                atomic_write_json_bounded(&staged, manifest, true, PROJECTION_MAX_BYTES)
+            } else {
+                remove_if_present(&staged)
+            }
+        })();
+        let result = prepare.and_then(|()| self.save_config(config));
+        if let Err(error) = result {
+            if self.load_config(share).is_ok_and(|saved| !saved.causal) {
+                let cleanup = remove_if_present(&self.share_path(share, Some("causal.json")))
+                    .and_then(|()| remove_if_present(&staged))
+                    .and_then(|()| sync_parent_directory(&self.share_dir(share)));
+                if let Err(cleanup) = cleanup {
+                    return Err(
+                        error.context(format!("unable to clean up staged migration: {cleanup:#}"))
+                    );
+                }
+            }
+            return Err(error);
+        }
+        self.finish_causal_migration(share)
+    }
+
+    pub(crate) fn finish_causal_migration(&self, share: ShareId) -> Result<()> {
+        let staged = self.share_path(share, Some("migration-manifest.json"));
+        match fs::symlink_metadata(&staged) {
+            Ok(metadata) => ensure!(metadata.is_file(), "invalid staged causal projection"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let manifest: Manifest = read_json(&staged, PROJECTION_MAX_BYTES)?;
+        manifest.validate(share)?;
+        let directory = self.share_dir(share);
+        sync_parent_directory(&directory)?;
+        atomic_replace(&staged, &self.share_manifest(share))
+            .context("unable to publish the staged causal projection")?;
+        sync_parent_directory(&directory)
     }
 
     #[cfg(unix)]
@@ -215,6 +282,14 @@ impl DataPaths {
             }
         }
         sync_parent_directory(&root)
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("unable to remove {}", path.display())),
     }
 }
 

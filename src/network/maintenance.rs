@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     HANDSHAKE_TIMEOUT,
-    io::{RecvStream, SendStream},
+    io::{RecvStream, SendStream, write_json},
     lifecycle::scan_active_share_locked,
     run_blocking,
     state::ActiveShare,
@@ -35,6 +35,7 @@ const READINESS_WINDOW_MS: u64 = 5 * 60 * 1000;
 pub(super) enum SessionMode {
     Unmanaged,
     Causal { version: u16 },
+    ChunkData { batch: super::multipath::BatchId },
     Mesh { group: ShareId, round: usize },
 }
 
@@ -109,7 +110,7 @@ async fn read<T: serde::de::DeserializeOwned>(recv: &mut RecvStream) -> Result<T
 }
 
 async fn write<T: Serialize + Sync>(send: &mut SendStream, value: &T) -> Result<()> {
-    frame::write_json(send, value, CONTROL_BYTES).await
+    write_json(send, value, CONTROL_BYTES).await
 }
 
 pub(super) async fn start_client_session(

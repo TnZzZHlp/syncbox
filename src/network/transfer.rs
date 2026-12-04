@@ -9,32 +9,27 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use iroh::EndpointId;
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::debug;
 
 use crate::{
-    chunk::{MAX_CHUNK_BYTES, read_chunk, write_chunk},
     manifest::{Manifest, ManifestRecordRef, current_time_ms, select_record},
-    types::{PROTOCOL_VERSION, ShareId},
+    types::PROTOCOL_VERSION,
 };
 
 use super::{
     HASH_BUFFER_BYTES,
     batch::TransferBatch,
-    io::{RecvStream, SendStream},
     local::{
         ensure_local_directory, local_file_matches_entry, manifest_path_depth, remove_local_path,
         safe_local_path, set_local_directory_permissions, set_local_file_permissions,
         write_local_file, write_local_staged_file, write_local_symlink,
     },
-    run_blocking,
     state::{ActiveShare, unsupported_symlink_count},
     wire::{
-        FilePayload, TransferFile, TransferReady, TransferRequest, ValidatedManifest,
-        validate_file_payloads, validate_path_list, validate_transfer_file_shapes,
-        validate_transfer_files, validate_transfer_files_iter, validate_transfer_ready,
+        FilePayload, TransferFile, TransferRequest, ValidatedManifest, validate_file_payloads,
+        validate_path_list, validate_transfer_file_shapes, validate_transfer_files,
+        validate_transfer_files_iter,
     },
 };
 
@@ -174,20 +169,6 @@ pub fn build_file_payloads(
     Ok(files)
 }
 
-#[cfg(test)]
-pub fn chunk_ranges(total: u64, offset: u64, chunk_size: usize) -> Vec<(u64, usize)> {
-    let mut ranges = Vec::new();
-    let mut current = offset.min(total);
-    while current < total {
-        let length = usize::try_from((total - current).min(chunk_size as u64))
-            .expect("chunk length is bounded by the requested chunk size");
-        ranges.push((current, length));
-        current += length as u64;
-    }
-    ranges.push((current, 0));
-    ranges
-}
-
 pub fn partial_path(share: &Arc<ActiveShare>, manifest_path: &str, sha256: &str) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(manifest_path.as_bytes());
@@ -227,29 +208,22 @@ pub fn partial_size(
     }
 }
 
-pub fn make_transfer_ready(
+pub fn upload_resumes(
     share: &Arc<ActiveShare>,
     request: &TransferRequest,
     manifest: &Manifest,
-) -> Result<TransferReady> {
+) -> Result<Vec<TransferFile>> {
     validate_transfer_files(&request.uploads, manifest)?;
-    let uploads = request
+    request
         .uploads
         .iter()
         .map(|file| {
             Ok(TransferFile {
-                path: file.path.clone(),
-                sha256: file.sha256.clone(),
-                size: file.size,
                 offset: partial_size(share, &file.path, &file.sha256, file.size)?,
+                ..file.clone()
             })
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(TransferReady {
-        protocol_version: PROTOCOL_VERSION,
-        share_id: request.share_id,
-        uploads,
-    })
+        .collect()
 }
 
 pub fn build_transfer_files(
@@ -292,125 +266,6 @@ pub fn build_transfer_files(
     files.sort_by(|left, right| left.path.cmp(&right.path));
     files.dedup_by(|left, right| left.path == right.path);
     Ok(files)
-}
-
-pub async fn send_upload_chunks(
-    share: &Arc<ActiveShare>,
-    peer_endpoint_id: EndpointId,
-    requested: &[TransferFile],
-    ready: &[TransferFile],
-    send: &mut SendStream,
-) -> Result<()> {
-    validate_transfer_file_shapes(requested)?;
-    validate_transfer_file_shapes(ready)?;
-    if requested.len() != ready.len() {
-        bail!("upload resume list has an unexpected length");
-    }
-    for (request, resume) in requested.iter().zip(ready) {
-        if request.path != resume.path
-            || request.sha256 != resume.sha256
-            || request.size != resume.size
-        {
-            bail!("upload resume metadata does not match the request");
-        }
-    }
-    send_file_chunks_from_root(share, peer_endpoint_id, ready, send).await
-}
-
-pub async fn send_file_chunks_from_root<W: tokio::io::AsyncWrite + Unpin>(
-    share: &Arc<ActiveShare>,
-    peer_endpoint_id: EndpointId,
-    files: &[TransferFile],
-    send: &mut W,
-) -> Result<()> {
-    let root = share.local_root()?;
-    send_file_chunks_from(share, &root, peer_endpoint_id, files, send).await
-}
-
-pub(super) async fn send_file_chunks_from<W: tokio::io::AsyncWrite + Unpin>(
-    share: &Arc<ActiveShare>,
-    root: &Path,
-    peer_endpoint_id: EndpointId,
-    files: &[TransferFile],
-    send: &mut W,
-) -> Result<()> {
-    let mut buffer = Vec::new();
-    for (file_index, file) in files.iter().enumerate() {
-        let file_index = u32::try_from(file_index).context("transfer file index overflow")?;
-        debug!(
-            share_id = %share.share_id,
-            peer_endpoint_id = %peer_endpoint_id,
-            path = %file.path,
-            size = file.size,
-            offset = file.offset,
-            "starting file upload"
-        );
-        let target = safe_local_path(root, &file.path, false)?;
-        let metadata = fs::symlink_metadata(&target)
-            .with_context(|| format!("unable to inspect shared file {}", target.display()))?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != file.size {
-            bail!(
-                "shared file changed before chunk transfer: {}",
-                target.display()
-            );
-        }
-        let mut source = tokio::fs::File::open(&target)
-            .await
-            .with_context(|| format!("unable to open shared file {}", target.display()))?;
-        if file.offset != 0 {
-            source
-                .seek(std::io::SeekFrom::Start(file.offset))
-                .await
-                .with_context(|| format!("unable to seek shared file {}", target.display()))?;
-        }
-        let required = usize::try_from(
-            file.size
-                .saturating_sub(file.offset)
-                .min(MAX_CHUNK_BYTES as u64),
-        )
-        .context("transfer chunk size does not fit this platform")?;
-        if buffer.len() < required {
-            if buffer.is_empty() {
-                buffer = vec![0_u8; required];
-            } else {
-                buffer.resize(required, 0);
-            }
-        }
-        let mut offset = file.offset;
-        while offset < file.size {
-            let wanted = usize::try_from((file.size - offset).min(buffer.len() as u64))
-                .context("transfer chunk size does not fit this platform")?;
-            let count = source
-                .read(&mut buffer[..wanted])
-                .await
-                .with_context(|| format!("unable to read shared file {}", target.display()))?;
-            if count == 0 {
-                bail!(
-                    "shared file ended during chunk transfer: {}",
-                    target.display()
-                );
-            }
-            write_chunk(send, file_index, offset, &buffer[..count]).await?;
-            offset += count as u64;
-        }
-        let after = fs::symlink_metadata(&target)
-            .with_context(|| format!("unable to inspect shared file {}", target.display()))?;
-        if !after.is_file() || after.len() != file.size {
-            bail!(
-                "shared file changed during chunk transfer: {}",
-                target.display()
-            );
-        }
-        debug!(
-            share_id = %share.share_id,
-            peer_endpoint_id = %peer_endpoint_id,
-            path = %file.path,
-            size = file.size,
-            offset = file.offset,
-            "completed file upload"
-        );
-    }
-    Ok(())
 }
 
 pub fn ensure_partial_file(path: &Path, offset: u64) -> Result<fs::File> {
@@ -483,139 +338,6 @@ pub fn verify_partial(path: &Path, file: &TransferFile, buffer: &mut Vec<u8>) ->
         );
     }
     Ok(())
-}
-
-pub async fn receive_file_chunks<R: tokio::io::AsyncRead + Unpin>(
-    share: &Arc<ActiveShare>,
-    peer_endpoint_id: EndpointId,
-    files: &[TransferFile],
-    recv: &mut R,
-) -> Result<Vec<CompletedFile>> {
-    receive_file_chunks_inner(share, peer_endpoint_id, files, recv, true).await
-}
-
-pub(super) async fn receive_file_chunks_unverified<R: tokio::io::AsyncRead + Unpin>(
-    share: &Arc<ActiveShare>,
-    peer_endpoint_id: EndpointId,
-    files: &[TransferFile],
-    recv: &mut R,
-) -> Result<Vec<CompletedFile>> {
-    receive_file_chunks_inner(share, peer_endpoint_id, files, recv, false).await
-}
-
-async fn receive_file_chunks_inner<R: tokio::io::AsyncRead + Unpin>(
-    share: &Arc<ActiveShare>,
-    peer_endpoint_id: EndpointId,
-    files: &[TransferFile],
-    recv: &mut R,
-    verify: bool,
-) -> Result<Vec<CompletedFile>> {
-    validate_transfer_file_shapes(files)?;
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
-    let download = share.download_counter(peer_endpoint_id);
-    let mut completed = Vec::new();
-    let mut data = Vec::new();
-    for (file_index, file) in files.iter().enumerate() {
-        let file_index = u32::try_from(file_index).context("transfer file index overflow")?;
-        debug!(
-            share_id = %share.share_id,
-            peer_endpoint_id = %peer_endpoint_id,
-            path = %file.path,
-            size = file.size,
-            offset = file.offset,
-            "starting file receive"
-        );
-        let partial = partial_path(share, &file.path, &file.sha256);
-        let destination = ensure_partial_file(&partial, file.offset)
-            .with_context(|| format!("unable to prepare transfer for {}", file.path))?;
-        let mut destination = tokio::fs::File::from_std(destination);
-        if file.offset != 0 {
-            destination
-                .seek(std::io::SeekFrom::Start(file.offset))
-                .await
-                .with_context(|| {
-                    format!("unable to seek transfer partial {}", partial.display())
-                })?;
-        }
-        let mut offset = file.offset;
-        while offset < file.size {
-            let count = read_chunk(
-                recv,
-                file_index,
-                offset,
-                file.size - offset,
-                &mut data,
-                |bytes| {
-                    if let Some(download) = &download {
-                        download.add(bytes);
-                    }
-                },
-            )
-            .await?;
-            destination
-                .write_all(&data[..count])
-                .await
-                .with_context(|| {
-                    format!("unable to write transfer partial {}", partial.display())
-                })?;
-            offset += count as u64;
-        }
-        if verify {
-            destination.sync_all().await.with_context(|| {
-                format!("unable to flush transfer partial {}", partial.display())
-            })?;
-            drop(destination);
-            run_blocking(|| verify_partial(&partial, file, &mut data))?;
-        } else {
-            destination.flush().await.with_context(|| {
-                format!("unable to flush transfer partial {}", partial.display())
-            })?;
-        }
-        completed.push(CompletedFile {
-            file: file.clone(),
-            staged_path: partial,
-        });
-        debug!(
-            share_id = %share.share_id,
-            peer_endpoint_id = %peer_endpoint_id,
-            path = %file.path,
-            size = file.size,
-            offset = file.offset,
-            "completed file receive"
-        );
-    }
-    Ok(completed)
-}
-
-pub async fn receive_download_chunks(
-    share: &Arc<ActiveShare>,
-    peer_endpoint_id: EndpointId,
-    files: &[TransferFile],
-    recv: &mut RecvStream,
-) -> Result<Vec<CompletedFile>> {
-    receive_file_chunks(share, peer_endpoint_id, files, recv).await
-}
-
-pub async fn receive_upload_chunks(
-    share: &Arc<ActiveShare>,
-    peer_endpoint_id: EndpointId,
-    share_id: ShareId,
-    requested: &[TransferFile],
-    ready: &[TransferFile],
-    recv: &mut RecvStream,
-) -> Result<Vec<CompletedFile>> {
-    validate_transfer_ready(
-        &TransferReady {
-            protocol_version: PROTOCOL_VERSION,
-            share_id,
-            uploads: ready,
-        },
-        share_id,
-        requested,
-    )?;
-    receive_file_chunks(share, peer_endpoint_id, ready, recv).await
 }
 
 #[allow(dead_code)]

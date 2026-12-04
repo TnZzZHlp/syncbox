@@ -32,6 +32,8 @@ pub struct ShareRegistry {
     pub(crate) shares: Arc<HashMap<ShareId, Arc<ActiveShare>>>,
 }
 
+pub(super) type WeakShares = std::sync::Weak<HashMap<ShareId, Arc<ActiveShare>>>;
+
 impl ShareRegistry {
     pub(crate) fn get(&self, share_id: ShareId) -> Option<Arc<ActiveShare>> {
         self.shares.get(&share_id).cloned()
@@ -65,7 +67,7 @@ pub async fn attempt_initial_sync(
     let Some(_share_lock) = paths.try_acquire_share_lock(share_id)? else {
         return Ok(InitialSyncStatus::Offline);
     };
-    let registry = load_registry(&paths, identity.endpoint_id(), &[share_id])?;
+    let registry = load_registered_shares(&paths, identity.endpoint_id(), &[share_id], false)?;
     let Some(share) = registry.get(share_id) else {
         return Ok(InitialSyncStatus::Offline);
     };
@@ -89,11 +91,15 @@ pub async fn attempt_initial_sync(
             ));
         }
     };
+    let accept_task = super::lifecycle::spawn_chunk_accept_loop(endpoint.clone(), registry.clone());
     let result = tokio::select! {
         result = sync_known_peers(&endpoint, &share) => result,
         () = heartbeat_loop(&registry) => unreachable!("heartbeat loop returned"),
     };
     endpoint.close().await;
+    if let Err(error) = accept_task.await {
+        warn!(%error, "initial synchronization chunk accept loop failed");
+    }
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => return Err(cleanup_initial_sync_error(&share, error)),
@@ -150,17 +156,32 @@ pub fn load_registry(
     endpoint_id: EndpointId,
     share_ids: &[ShareId],
 ) -> Result<ShareRegistry> {
+    load_registered_shares(paths, endpoint_id, share_ids, true)
+}
+
+pub(super) fn load_registered_shares(
+    paths: &DataPaths,
+    endpoint_id: EndpointId,
+    share_ids: &[ShareId],
+    migrate_legacy: bool,
+) -> Result<ShareRegistry> {
     let mut shares = HashMap::new();
     let connections = Arc::new(ConnectionPool::default());
     for share_id in share_ids {
-        let config = paths.load_config(*share_id)?;
+        let mut config = paths.load_config(*share_id)?;
         let management = paths.load_management(*share_id)?;
+        if migrate_legacy && !config.causal && !config.managed && management.is_none() {
+            causal::migrate(paths, &mut config, endpoint_id).map_err(|error| {
+                error.context(format!("unable to migrate legacy share {share_id}"))
+            })?;
+        }
         if config.causal {
             anyhow::ensure!(
                 management.is_none(),
                 "causal shares do not use fixed maintenance rosters"
             );
             paths.load_causal(*share_id)?;
+            paths.finish_causal_migration(*share_id)?;
         }
         let control_key = if let Some(control) = &management {
             anyhow::ensure!(
@@ -190,6 +211,9 @@ pub fn load_registry(
                 share_id: *share_id,
                 config: Arc::new(RwLock::new(config)),
                 receive_lock: Arc::new(Mutex::new(())),
+                chunk_grants: Arc::default(),
+                #[cfg(test)]
+                chunk_path_reports: Arc::default(),
                 operation_lock: Arc::new(Mutex::new(())),
                 causal_object_gate: Arc::new(tokio::sync::RwLock::new(())),
                 causal_objects_dirty: Arc::new(AtomicBool::new(true)),
@@ -211,9 +235,9 @@ pub fn load_registry(
             }),
         );
     }
-    Ok(ShareRegistry {
-        shares: Arc::new(shares),
-    })
+    let shares = Arc::new(shares);
+    connections.register_incoming_shares(Arc::downgrade(&shares));
+    Ok(ShareRegistry { shares })
 }
 
 pub fn resolve_causal_offline(

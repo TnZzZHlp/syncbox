@@ -1,26 +1,18 @@
-use std::{
-    collections::BTreeSet,
-    fs::{self, File},
-    io::Read as _,
-    sync::Arc,
-};
+use std::{collections::BTreeSet, io::Read as _, sync::Arc};
 
 use anyhow::{Result, anyhow, ensure};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
     manifest::{
-        Manifest,
+        LocalRoot, Manifest,
         causal::{LocalPaths, Resolution, State, Value, with_wire_spellings},
     },
     storage::{CausalStore, Installation},
     types::ShareId,
 };
 
-use crate::network::{
-    local::safe_local_path,
-    state::{ActiveShare, update_runtime},
-};
+use crate::network::state::{ActiveShare, update_runtime};
 
 use super::{
     access::restore_parent_modes,
@@ -339,13 +331,7 @@ fn capture_object(
     if let Some(Value::File { size, sha256, .. }) = value
         && !share.causal_object_checks.has(share, sha256, *size)?
     {
-        let source = safe_local_path(root, path, false)?;
-        let metadata = fs::symlink_metadata(&source)?;
-        ensure!(
-            metadata.is_file(),
-            "local file changed while capturing {path}"
-        );
-        let input = File::open(&source)?;
+        let input = LocalRoot::open(root)?.open_file(path)?;
         share.paths.write_object(share.share_id, sha256, |output| {
             copy_verified(input, output, *size, sha256)
         })?;

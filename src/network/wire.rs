@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, net::SocketAddr};
 
 use anyhow::{Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -14,7 +14,8 @@ use crate::{
 
 use super::{
     batch::{MAX_TRANSFER_FILES, TransferBatch},
-    io::{RecvStream, SendStream},
+    io::{RecvStream, SendStream, write_json},
+    multipath::{BatchId, validate_direct_addrs},
 };
 
 pub const MAX_CONTROL_FRAME_BYTES: usize = 96 * 1024 * 1024;
@@ -25,6 +26,7 @@ pub struct SyncRequest {
     pub(crate) share_id: ShareId,
     pub(crate) manifest_digest: [u8; 32],
     pub(crate) known_peers: Vec<String>,
+    pub(crate) direct_addrs: Vec<SocketAddr>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +36,7 @@ pub struct SyncResponse {
     pub(crate) share_id: ShareId,
     pub(crate) manifest_digest: [u8; 32],
     pub(crate) known_peers: Vec<String>,
+    pub(crate) direct_addrs: Vec<SocketAddr>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,6 +63,7 @@ pub struct TransferReady<F = Vec<TransferFile>> {
     pub(crate) protocol_version: u16,
     pub(crate) share_id: ShareId,
     pub(crate) uploads: F,
+    pub(crate) batch: BatchId,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +75,7 @@ pub struct TransferResponse<M = Manifest, F = Vec<TransferFile>> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) manifest: Option<M>,
     pub(crate) files: F,
+    pub(crate) batch: BatchId,
 }
 
 impl<'a> TransferResponse<&'a Manifest, &'a [TransferFile]> {
@@ -80,6 +85,7 @@ impl<'a> TransferResponse<&'a Manifest, &'a [TransferFile]> {
         manifest_digest: [u8; 32],
         manifest: &'a Manifest,
         files: &'a [TransferFile],
+        batch: BatchId,
     ) -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION,
@@ -87,6 +93,7 @@ impl<'a> TransferResponse<&'a Manifest, &'a [TransferFile]> {
             manifest_digest,
             manifest: (previous_digest != &manifest_digest).then_some(manifest),
             files,
+            batch,
         }
     }
 }
@@ -113,6 +120,7 @@ pub fn validate_sync_request(request: &SyncRequest, share_id: ShareId) -> Result
     if request.protocol_version != PROTOCOL_VERSION || request.share_id != share_id {
         bail!("sync request has an incompatible protocol or share ID");
     }
+    validate_direct_addrs(&request.direct_addrs)?;
     validate_wire_peers(&request.known_peers)
 }
 
@@ -120,6 +128,7 @@ pub fn validate_sync_response(response: &SyncResponse, share_id: ShareId) -> Res
     if response.protocol_version != PROTOCOL_VERSION || response.share_id != share_id {
         bail!("sync response has an incompatible protocol or share ID");
     }
+    validate_direct_addrs(&response.direct_addrs)?;
     validate_wire_peers(&response.known_peers)
 }
 
@@ -367,7 +376,7 @@ pub fn validate_file_payloads(files: &[FilePayload], manifest: &Manifest) -> Res
 }
 
 pub async fn write_json_frame<T: Serialize + Sync>(send: &mut SendStream, value: &T) -> Result<()> {
-    frame::write_json(send, value, MAX_CONTROL_FRAME_BYTES).await
+    write_json(send, value, MAX_CONTROL_FRAME_BYTES).await
 }
 
 pub async fn read_json_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {

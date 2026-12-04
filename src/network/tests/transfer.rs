@@ -144,11 +144,6 @@ fn mismatched_staged_metadata_does_not_install_or_remove_content() {
 }
 
 #[test]
-fn chunk_ranges_resume_from_existing_offset() {
-    assert_eq!(chunk_ranges(10, 4, 3), vec![(4, 3), (7, 3), (10, 0)]);
-}
-
-#[test]
 fn download_resume_checks_are_limited_to_the_selected_batch() {
     let temporary = TempDir::new().unwrap();
     let root = temporary.path().join("share");

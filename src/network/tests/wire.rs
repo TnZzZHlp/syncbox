@@ -6,6 +6,7 @@ fn borrowed_transfer_ready_preserves_the_existing_wire_message() {
     let owned = TransferReady {
         protocol_version: PROTOCOL_VERSION,
         share_id,
+        batch: [1; 16],
         uploads: vec![TransferFile {
             path: "file".to_owned(),
             sha256: "a".repeat(64),
@@ -17,6 +18,7 @@ fn borrowed_transfer_ready_preserves_the_existing_wire_message() {
         protocol_version: PROTOCOL_VERSION,
         share_id,
         uploads: owned.uploads.as_slice(),
+        batch: owned.batch,
     };
     let encoded = serde_json::to_vec(&borrowed).unwrap();
     assert_eq!(encoded, serde_json::to_vec(&owned).unwrap());
@@ -111,7 +113,7 @@ fn transfer_response_reuses_the_verified_manifest_for_the_same_digest() {
     let digest = manifest.sync_digest(share_id).unwrap();
     let previous = ValidatedManifest::validate(&manifest, share_id).unwrap();
 
-    let response = TransferResponse::new(share_id, &digest, digest, &manifest, &[]);
+    let response = TransferResponse::new(share_id, &digest, digest, &manifest, &[], [0; 16]);
     let encoded = serde_json::to_value(response).unwrap();
     assert!(encoded.get("manifest").is_none());
     let decoded: TransferResponse = serde_json::from_value(encoded).unwrap();
@@ -142,7 +144,7 @@ fn transfer_response_transmits_a_changed_manifest() {
     );
     let updated_digest = changed.sync_digest(share_id).unwrap();
 
-    let response = TransferResponse::new(share_id, &digest, updated_digest, &changed, &[]);
+    let response = TransferResponse::new(share_id, &digest, updated_digest, &changed, &[], [0; 16]);
     let encoded = serde_json::to_vec(&response).unwrap();
     let decoded: TransferResponse = serde_json::from_slice(&encoded).unwrap();
     let validated = validate_transfer_response(&decoded, share_id, previous, &digest).unwrap();
@@ -164,6 +166,7 @@ fn transfer_response_rejects_a_digest_reference_without_its_manifest() {
         manifest_digest: digest,
         manifest: None,
         files: Vec::new(),
+        batch: [0; 16],
     };
     response.manifest_digest[0] ^= 1;
     assert!(validate_transfer_response(&response, share_id, previous, &digest).is_err());
@@ -189,6 +192,25 @@ fn transfer_description_rejects_multiple_files_over_the_byte_limit() {
 }
 
 #[test]
+fn sync_request_rejects_unusable_or_excess_direct_addresses() {
+    let share_id = ShareId([116; 32]);
+    let mut request = SyncRequest {
+        protocol_version: PROTOCOL_VERSION,
+        share_id,
+        manifest_digest: [0; 32],
+        known_peers: Vec::new(),
+        direct_addrs: vec!["192.0.2.1:443".parse().unwrap(); 16],
+    };
+    validate_sync_request(&request, share_id).unwrap();
+    request.direct_addrs.push("192.0.2.2:443".parse().unwrap());
+    assert!(validate_sync_request(&request, share_id).is_err());
+    for invalid in ["0.0.0.0:443", "[::]:443", "192.0.2.1:0"] {
+        request.direct_addrs = vec![invalid.parse().unwrap()];
+        assert!(validate_sync_request(&request, share_id).is_err());
+    }
+}
+
+#[test]
 fn sync_request_carries_only_the_manifest_digest() {
     let share_id = ShareId([42; 32]);
     let manifest = Manifest::empty(share_id, 1);
@@ -198,6 +220,7 @@ fn sync_request_carries_only_the_manifest_digest() {
         share_id,
         manifest_digest: digest,
         known_peers: Vec::new(),
+        direct_addrs: Vec::new(),
     };
     let encoded = serde_json::to_value(&request).unwrap();
 

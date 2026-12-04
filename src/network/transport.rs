@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -12,10 +12,12 @@ use iroh::{
 use tokio::{sync::Semaphore, time::timeout};
 
 use super::{
-    SYNCBOX_ALPN,
+    MAX_INCOMING_HANDLERS, SYNCBOX_ALPN,
     connection_cache::{ConnectionCache, PeerSlot, StreamLease},
     diagnostics::trace_connection,
     discovery::attach_local_discovery,
+    incoming::{StreamLimits, handle_incoming},
+    registry::WeakShares,
 };
 
 pub(super) use super::connection_cache::{CONNECTION_IDLE_TIMEOUT, MAX_CONNECTION_STREAMS};
@@ -25,6 +27,8 @@ const MAX_CONCURRENT_DIALS: usize = 8;
 pub(super) struct ConnectionPool {
     connections: ConnectionCache,
     dial_permits: Semaphore,
+    incoming_shares: OnceLock<WeakShares>,
+    incoming_limits: Arc<StreamLimits>,
 }
 
 impl Default for ConnectionPool {
@@ -32,11 +36,17 @@ impl Default for ConnectionPool {
         Self {
             connections: ConnectionCache::default(),
             dial_permits: Semaphore::new(MAX_CONCURRENT_DIALS),
+            incoming_shares: OnceLock::new(),
+            incoming_limits: Arc::default(),
         }
     }
 }
 
 impl ConnectionPool {
+    pub(super) fn register_incoming_shares(&self, shares: WeakShares) {
+        assert!(self.incoming_shares.set(shares).is_ok());
+    }
+
     async fn connect(
         &self,
         endpoint: &Endpoint,
@@ -73,6 +83,19 @@ impl ConnectionPool {
         if connection.remote_id() != peer {
             connection.close(0_u8.into(), b"unexpected peer");
             bail!("connected Iroh endpoint does not match the expected peer");
+        }
+        if let Some(shares) = self.incoming_shares.get() {
+            let endpoint = endpoint.clone();
+            let connection = connection.clone();
+            let shares = shares.clone();
+            let limits = Arc::clone(&self.incoming_limits);
+            tokio::spawn(async move {
+                if let Err(error) =
+                    handle_incoming(endpoint, connection, shares, limits, true).await
+                {
+                    tracing::debug!(%error, "outbound chunk stream handler failed");
+                }
+            });
         }
         *cached = Some(connection.clone());
         drop(cached);
@@ -138,7 +161,11 @@ pub(super) async fn bind_endpoint(
         .address_lookup(DnsAddressLookup::n0_dns())
         .transport_config(
             QuicTransportConfig::builder()
-                .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONNECTION_STREAMS))
+                .max_concurrent_bidi_streams(VarInt::from_u32(
+                    MAX_CONNECTION_STREAMS
+                        + u32::try_from(MAX_INCOMING_HANDLERS)
+                            .expect("chunk stream limit fits QUIC"),
+                ))
                 .build(),
         )
         .secret_key(secret_key)

@@ -15,7 +15,7 @@ use tracing::{error, warn};
 
 use super::{
     HANDSHAKE_TIMEOUT, MAX_INCOMING_HANDLERS, diagnostics,
-    incoming::handle_incoming,
+    incoming::{StreamLimits, handle_incoming},
     maintenance::drive,
     peer_sessions::sync_known_peers,
     registry::ShareRegistry,
@@ -90,9 +90,20 @@ pub async fn drain_incoming_handlers(handlers: &mut tokio::task::JoinSet<()>) {
 }
 
 pub fn spawn_accept_loop(endpoint: Endpoint, registry: ShareRegistry) -> JoinHandle<()> {
+    accept_loop(endpoint, registry, false)
+}
+
+pub(super) fn spawn_chunk_accept_loop(
+    endpoint: Endpoint,
+    registry: ShareRegistry,
+) -> JoinHandle<()> {
+    accept_loop(endpoint, registry, true)
+}
+
+fn accept_loop(endpoint: Endpoint, registry: ShareRegistry, chunk_only: bool) -> JoinHandle<()> {
     tokio::spawn(async move {
         let permits = Arc::new(Semaphore::new(MAX_INCOMING_HANDLERS));
-        let stream_permits = Arc::new(Semaphore::new(MAX_INCOMING_HANDLERS));
+        let limits = Arc::new(StreamLimits::default());
         let mut handlers = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -114,8 +125,9 @@ pub fn spawn_accept_loop(endpoint: Endpoint, registry: ShareRegistry) -> JoinHan
                     let Ok(permit) = permits.clone().try_acquire_owned() else {
                         continue;
                     };
-                    let registry = registry.clone();
-                    let stream_permits = Arc::clone(&stream_permits);
+                    let endpoint = endpoint.clone();
+                    let shares = Arc::downgrade(&registry.shares);
+                    let limits = Arc::clone(&limits);
                     handlers.spawn(async move {
                         let _permit = permit;
                         let started = Instant::now();
@@ -138,7 +150,7 @@ pub fn spawn_accept_loop(endpoint: Endpoint, registry: ShareRegistry) -> JoinHan
                         };
                         diagnostics::trace_connection(&connection, false, Some(started.elapsed()));
                         let peer_endpoint_id = connection.remote_id();
-                        if let Err(error) = handle_incoming(connection, registry, stream_permits).await {
+                        if let Err(error) = handle_incoming(endpoint, connection, shares, limits, chunk_only).await {
                             warn!(
                                 peer_endpoint_id = %peer_endpoint_id,
                                 error = %format_args!("{error:#}"),

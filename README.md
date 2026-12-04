@@ -39,16 +39,23 @@ Syncbox is a Rust command-line application for synchronizing multiple independen
 
 ## Upgrades
 
-New shares use causal synchronization and version 2 tickets with the same `syncbox1:` prefix.
-Upgrade every device before joining a new share. Existing shares keep their original protocol;
-causal and legacy sessions cannot exchange manifests. Legacy protocol version 9 remains incompatible
-with earlier wire versions. `syncbox init --legacy` is available for fixed-roster shares.
+Upgrade every device in a share together. Wire protocol version 10 includes concurrent multipath
+transfers and hybrid post-quantum encryption in both modes. Each control and chunk stream uses a
+share-authenticated ephemeral ML-KEM-768 exchange and ChaCha20-Poly1305 records over the existing
+Iroh QUIC/TLS connection. Peers running version 9 or earlier, or an unreleased version 10 build
+without this encryption, cannot sync. Causal and legacy peers cannot exchange manifests.
 
-To migrate a legacy share, stop every device, set aside any unsynchronized changes, and verify one
-copy of the shared files. Run `syncbox init` on that copy in a separate directory to create a new
-Share ID. Join other devices into empty directories using the new ticket. Review and import any
-changes set aside earlier. Do not restore old manifests or copy private replica state into a new
-share. Keep the old directories until the migration has been verified.
+After upgrading, `syncbox run` or `syncbox scan` automatically converts unmanaged legacy shares in
+place. The directory, Share ID, share secret, device identity, and known peers stay the same. Already
+registered devices don't need to rejoin or exchange new tickets. Identical local files are reused
+without retransmission. A joiner waits for a ready peer (start the original creator to begin) and
+keeps unsynchronized edits as conflicts when they differ from the creator's version. New local files
+are synchronized normally. `syncbox status` and `syncbox ticket` don't trigger conversion.
+
+New and converted causal shares issue version 2 tickets with the same `syncbox1:` prefix. Configured
+fixed-roster shares stay in legacy mode and keep their maintenance votes and tombstone reclamation.
+Use `syncbox init --legacy` only for fixed-roster maintenance; configure the roster before running
+synchronization with the upgraded binary.
 
 ## Quick start
 

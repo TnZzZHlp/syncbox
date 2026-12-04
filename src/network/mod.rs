@@ -8,7 +8,8 @@
 //! - `lifecycle`: watchers, accept loop, sync cycles, and shutdown.
 //! - `client`: outbound peer synchronization.
 //! - `incoming`: inbound connection and stream handling.
-//! - `auth`: per-stream HMAC authentication handshake.
+//! - `auth`: per-stream HMAC authentication and ML-KEM key exchange.
+//! - `pq`: authenticated encryption records for control and chunk streams.
 //! - `wire`: versioned protocol messages, their validation, and JSON frames.
 //! - `transfer`: transfer planning, chunk streaming, and remote apply.
 //! - `local`: shared-directory path, permission, and staged-write helpers.
@@ -40,9 +41,11 @@ mod io;
 mod lifecycle;
 mod local;
 mod maintenance;
+mod multipath;
 mod peer_connections;
 mod peer_directory;
 mod peer_sessions;
+mod pq;
 mod registry;
 mod scheduling;
 mod state;
@@ -72,6 +75,22 @@ pub async fn run(
     share_ids: Vec<ShareId>,
     once: bool,
 ) -> Result<()> {
+    let registry_lock = paths.acquire_registry_lock()?;
+    let Some(_device_lock) = paths.try_acquire_device_run_lock()? else {
+        anyhow::bail!("syncbox run is already active for this device");
+    };
+    let mut share_ids = share_ids;
+    share_ids.sort_unstable();
+    share_ids.dedup();
+    let _share_locks = share_ids
+        .iter()
+        .map(|&share_id| {
+            paths.try_acquire_share_lock(share_id)?.ok_or_else(|| {
+                anyhow!("share {share_id} is already in use by another Syncbox process")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    drop(registry_lock);
     let _control_locks = share_ids
         .iter()
         .filter(|_| paths.control_root().is_some())

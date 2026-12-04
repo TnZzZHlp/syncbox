@@ -1,19 +1,119 @@
 use std::{
-    future::Future as _,
+    future::Future,
     io,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
 
+use anyhow::{Context as _, Result};
+use serde::Serialize;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    time::{Instant, Sleep},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf},
+    time::{Instant, MissedTickBehavior, Sleep, interval_at, timeout},
 };
 
+use crate::frame;
+
+use super::pq::{PqRecvStream, PqSendStream};
+
+pub(super) const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+pub(super) async fn write_json<W: AsyncWrite + Unpin, T: Serialize + Sync>(
+    send: &mut W,
+    value: &T,
+    limit: usize,
+) -> Result<()> {
+    frame::write_json(send, value, limit).await?;
+    send.flush()
+        .await
+        .context("unable to flush sync protocol frame")
+}
+
+pub(super) async fn send_while<T, W: AsyncWrite + Unpin>(
+    send: &mut W,
+    interval: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut timer = interval_at(Instant::now() + interval, interval);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut work => return result,
+            _ = timer.tick() => {
+                let progress = async {
+                    send.write_all(&0_u32.to_be_bytes()).await?;
+                    send.flush().await
+                };
+                if let Err(error) = progress.await {
+                    let _ = work.await;
+                    return Err(error).context("unable to send sync progress");
+                }
+            }
+        }
+    }
+}
+
 pub(super) const IO_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-pub(super) type SendStream = ProgressIo<iroh::endpoint::SendStream>;
-pub(super) type RecvStream = ProgressIo<iroh::endpoint::RecvStream>;
+pub(super) type PlainRecvStream = ProgressIo<iroh::endpoint::RecvStream>;
+pub(super) type SendStream = PqSendStream<ProgressIo<iroh::endpoint::SendStream>>;
+pub(super) type RecvStream = PqRecvStream<PlainRecvStream>;
+
+impl SendStream {
+    pub(super) async fn finish(&mut self) -> io::Result<()> {
+        self.shutdown().await
+    }
+
+    pub(super) fn reset(&mut self) {
+        let _ = self.inner_mut().inner_mut().reset(0_u8.into());
+    }
+}
+
+impl RecvStream {
+    pub(super) fn stop(&mut self) {
+        let _ = self.inner_mut().inner_mut().stop(0_u8.into());
+    }
+
+    async fn expect_final(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.read(&mut [0]).await? == 0,
+            "unexpected data before final sync record"
+        );
+        Ok(())
+    }
+}
+
+pub(super) async fn finish_client_stream(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+) -> Result<()> {
+    send.finish()
+        .await
+        .context("unable to finish sending sync stream")?;
+    recv.expect_final()
+        .await
+        .context("unable to finish receiving sync stream")
+}
+
+pub(super) async fn finish_server_stream(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+) -> Result<()> {
+    recv.expect_final()
+        .await
+        .context("unable to finish receiving sync stream")?;
+    send.finish()
+        .await
+        .context("unable to finish sending sync stream")?;
+    let _ = timeout(
+        Duration::from_secs(5),
+        send.inner_mut().inner_mut().stopped(),
+    )
+    .await;
+    Ok(())
+}
 
 pub(super) struct ProgressIo<T> {
     inner: T,
@@ -113,8 +213,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ProgressIo<T> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
     use super::*;
 
     #[tokio::test]

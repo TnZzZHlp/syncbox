@@ -1,39 +1,14 @@
-use std::{future::Future, time::Duration};
+use std::future::Future;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _},
-    time::{Instant, MissedTickBehavior, interval_at},
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::frame;
+use crate::{frame, network::io::write_json};
+
+pub(super) use crate::network::io::{PROGRESS_INTERVAL as INTERVAL, send_while};
 
 use super::Role;
-
-pub(super) const INTERVAL: Duration = Duration::from_secs(5);
-
-pub(super) async fn send_while<T, W: AsyncWrite + Unpin>(
-    send: &mut W,
-    interval: Duration,
-    work: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    let mut timer = interval_at(Instant::now() + interval, interval);
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    tokio::pin!(work);
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut work => return result,
-            _ = timer.tick() => {
-                if let Err(error) = send.write_all(&0_u32.to_be_bytes()).await {
-                    let _ = work.await;
-                    return Err(error).context("unable to send causal progress");
-                }
-            }
-        }
-    }
-}
 
 pub(super) async fn ordered<
     Local,
@@ -53,7 +28,7 @@ pub(super) async fn ordered<
         None
     };
     let (local, message) = send_while(send, INTERVAL, work).await?;
-    frame::write_json(send, &message, limit).await?;
+    write_json(send, &message, limit).await?;
     let remote = match remote {
         Some(message) => message,
         None => frame::read_json_with_progress(recv, limit).await?,
@@ -64,6 +39,8 @@ pub(super) async fn ordered<
 #[cfg(test)]
 #[tokio::test]
 async fn progress_frames_keep_a_control_read_alive_until_its_reply() {
+    use std::time::Duration;
+
     use crate::network::io::ProgressIo;
 
     let (mut send, recv) = tokio::io::duplex(16);

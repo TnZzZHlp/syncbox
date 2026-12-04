@@ -62,62 +62,6 @@ fn windows_retains_remote_symlink_as_unsupported_without_blocking_files() {
     assert_eq!(scanned.manifest.symlinks, remote.symlinks);
 }
 
-#[tokio::test]
-async fn binary_file_transfer_resumes_and_verifies_staged_files() {
-    let source_dir = TempDir::new().unwrap();
-    let destination_dir = TempDir::new().unwrap();
-    let source_root = source_dir.path().join("share");
-    let destination_root = destination_dir.path().join("share");
-    fs::create_dir(&source_root).unwrap();
-    fs::create_dir(&destination_root).unwrap();
-    let share_id = ShareId([61; 32]);
-    let sender_id = SecretKey::from_bytes(&[62; 32]).public();
-    let receiver_id = SecretKey::from_bytes(&[63; 32]).public();
-    let source = active_share(&source_root, Manifest::empty(share_id, 0), sender_id);
-    let destination = active_share(&destination_root, Manifest::empty(share_id, 0), receiver_id);
-    let payload = vec![0xa5; MAX_CHUNK_BYTES + 1000];
-    let contents = [
-        ("large", payload.as_slice()),
-        ("empty", b""),
-        ("resumed", b"resume"),
-        ("last", b"last"),
-    ];
-    let files = contents
-        .iter()
-        .map(|(name, bytes)| {
-            fs::write(source_root.join(name), bytes).unwrap();
-            TransferFile {
-                path: (*name).to_owned(),
-                sha256: hex::encode(Sha256::digest(bytes)),
-                size: bytes.len() as u64,
-                offset: match *name {
-                    "large" => 73,
-                    "resumed" => bytes.len() as u64,
-                    _ => 0,
-                },
-            }
-        })
-        .collect::<Vec<_>>();
-    let partial = partial_path(&destination, &files[0].path, &files[0].sha256);
-    fs::write(&partial, &payload[..73]).unwrap();
-    fs::write(
-        partial_path(&destination, &files[2].path, &files[2].sha256),
-        b"resume",
-    )
-    .unwrap();
-    let (mut send, mut recv) = tokio::io::duplex(4096);
-    let (sent, received) = tokio::join!(
-        send_file_chunks_from_root(&source, receiver_id, &files, &mut send),
-        receive_file_chunks(&destination, sender_id, &files, &mut recv),
-    );
-    sent.unwrap();
-    let completed = received.unwrap();
-    assert_eq!(completed.len(), contents.len());
-    for (file, (_, bytes)) in completed.iter().zip(contents) {
-        assert_eq!(fs::read(&file.staged_path).unwrap(), bytes);
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn valid_transfer_partial_resumes_and_survives_verification() {

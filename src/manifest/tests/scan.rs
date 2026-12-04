@@ -34,7 +34,8 @@ fn live_scan_does_not_reuse_hash_after_replacement_with_same_mtime_and_size() {
     let share = ShareId([28; 32]);
     let endpoint = SecretKey::from_bytes(&[29; 32]).public();
     let mut hashes = ScanHashes::default();
-    let before = scan_live_manifest(temporary.path(), share, &endpoint, 1, &mut hashes).unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let before = scan_live_manifest(&root, share, &endpoint, 1, &mut hashes).unwrap();
     let replacement = temporary.path().join("replacement");
     fs::write(&replacement, b"new").unwrap();
     fs::File::open(&replacement)
@@ -42,7 +43,7 @@ fn live_scan_does_not_reuse_hash_after_replacement_with_same_mtime_and_size() {
         .set_times(fs::FileTimes::new().set_modified(modified))
         .unwrap();
     fs::rename(&replacement, &file).unwrap();
-    let after = scan_live_manifest(temporary.path(), share, &endpoint, 2, &mut hashes).unwrap();
+    let after = scan_live_manifest(&root, share, &endpoint, 2, &mut hashes).unwrap();
 
     assert_eq!(
         before.entries["file"].modified_at_ns,

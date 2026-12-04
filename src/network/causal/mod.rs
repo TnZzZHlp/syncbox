@@ -12,11 +12,13 @@ use super::state::{ActiveShare, update_runtime};
 mod access;
 mod exchange;
 mod materialize;
+mod migrate;
 mod objects;
 mod progress;
 mod replica;
 
 pub(super) use exchange::{Role, synchronize};
+pub(super) use migrate::migrate;
 pub(super) use objects::{ObjectChecks, run_audits};
 pub(super) use replica::resolve;
 
@@ -48,7 +50,8 @@ pub(super) fn scan_locked(share: &Arc<ActiveShare>) -> Result<usize> {
             return Ok(0);
         }
     };
-    if let Ok(_exclusive) = share.causal_object_gate.try_write()
+    if store.ready
+        && let Ok(_exclusive) = share.causal_object_gate.try_write()
         && share.causal_objects_dirty.swap(false, Ordering::AcqRel)
     {
         let files = store.state.files()?;

@@ -35,9 +35,11 @@ async fn local_discovery_synchronizes_without_external_lookup() {
     let handler = tokio::spawn(async move {
         let connection = receiver.accept().await.unwrap().await.unwrap();
         handle_incoming(
+            receiver,
             connection,
-            registry,
-            Arc::new(Semaphore::new(MAX_INCOMING_HANDLERS)),
+            Arc::downgrade(&registry.shares),
+            Arc::default(),
+            false,
         )
         .await
         .unwrap();
@@ -231,9 +233,15 @@ async fn busy_receiver_waits_for_stream_capacity_instead_of_resetting_the_stream
     let receiver = server.clone();
     let handler = tokio::spawn(async move {
         let connection = receiver.accept().await.unwrap().await.unwrap();
-        handle_incoming(connection, registry, Arc::new(Semaphore::new(1)))
-            .await
-            .unwrap();
+        handle_incoming(
+            receiver,
+            connection,
+            Arc::downgrade(&registry.shares),
+            Arc::new(StreamLimits::new(1)),
+            false,
+        )
+        .await
+        .unwrap();
     });
     timeout(Duration::from_secs(3), async {
         let (send, recv, lease, _connection) = share
@@ -241,16 +249,15 @@ async fn busy_receiver_waits_for_stream_capacity_instead_of_resetting_the_stream
             .open_stream(&client, server.id())
             .await
             .unwrap();
-        let mut send = ProgressIo::new(send, IO_IDLE_TIMEOUT);
-        let mut recv = ProgressIo::new(recv, IO_IDLE_TIMEOUT);
-        let hello = make_client_hello(
+        let (send, recv) = authenticate_client_stream(
             &share.config().unwrap(),
-            &client.id(),
-            &server.id(),
-            [72; 32],
-        );
-        send.write_all(&hello).await.unwrap();
-        read_server_hello(&mut recv).await.unwrap();
+            client.id(),
+            server.id(),
+            send,
+            recv,
+        )
+        .await
+        .unwrap();
         let (result, ()) = tokio::join!(sync_with_peer(&client, &share, server.id()), async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             drop((send, recv, lease));
@@ -306,9 +313,11 @@ async fn synchronization_reuses_one_connection_across_shares_and_rounds() {
     let handler = tokio::spawn(async move {
         let connection = receiver.accept().await.unwrap().await.unwrap();
         handle_incoming(
+            receiver,
             connection,
-            registry,
-            Arc::new(Semaphore::new(MAX_INCOMING_HANDLERS)),
+            Arc::downgrade(&registry.shares),
+            Arc::default(),
+            false,
         )
         .await
         .unwrap();
@@ -316,16 +325,15 @@ async fn synchronization_reuses_one_connection_across_shares_and_rounds() {
     timeout(Duration::from_secs(10), async {
         let (send, recv, stalled_lease, _connection) =
             connections.open_stream(&client, server.id()).await.unwrap();
-        let mut stalled_send = ProgressIo::new(send, IO_IDLE_TIMEOUT);
-        let mut stalled_recv = ProgressIo::new(recv, IO_IDLE_TIMEOUT);
-        let hello = make_client_hello(
+        let (stalled_send, stalled_recv) = authenticate_client_stream(
             &clients[0].config().unwrap(),
-            &client.id(),
-            &server.id(),
-            [66; 32],
-        );
-        stalled_send.write_all(&hello).await.unwrap();
-        read_server_hello(&mut stalled_recv).await.unwrap();
+            client.id(),
+            server.id(),
+            send,
+            recv,
+        )
+        .await
+        .unwrap();
         sync_with_peer(&client, &clients[1], server.id())
             .await
             .unwrap();

@@ -20,11 +20,13 @@ pub(crate) const PREVIOUS_MANIFEST_FORMAT_VERSION: u16 = 2;
 pub(crate) const LEGACY_MANIFEST_FORMAT_VERSION: u16 = 1;
 
 pub(crate) mod causal;
+mod local_file;
 mod merge;
 mod model;
 mod path;
 mod scan;
 
+pub(crate) use local_file::LocalRoot;
 pub(crate) use path::relative_manifest_path;
 pub(crate) use scan::{ScanHashes, scan_live_manifest, scan_manifest_cached_after_validation};
 

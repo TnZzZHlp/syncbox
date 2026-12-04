@@ -27,7 +27,7 @@ enum Command {
         name: Option<String>,
         #[arg(
             long,
-            help = "Use the legacy protocol and optional fixed maintenance roster"
+            help = "Initialize for fixed-roster maintenance using the legacy protocol"
         )]
         legacy: bool,
     },

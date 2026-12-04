@@ -61,8 +61,14 @@ async fn mesh_syncs_without_a_hub_reclaims_unanimously_and_fences_old_state() {
                 .unwrap();
             paths.save_identity_bytes(&key.to_bytes()).unwrap();
             paths.save_management(&state).unwrap();
+            let _share_lock = paths.acquire_share_lock(share_id).unwrap();
+            let _control_lock = paths.acquire_control_lock(share_id).unwrap();
             let registry = load_registry(&paths, endpoint.id(), &[share_id]).unwrap();
-            shares.push(registry.get(share_id).unwrap());
+            let active = registry.get(share_id).unwrap();
+            assert!(active.managed);
+            assert!(!active.config().unwrap().causal);
+            assert!(!paths.object_root(share_id).exists());
+            shares.push(active);
             registries.push(registry);
         }
         let foreign = shares[0]
