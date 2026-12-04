@@ -359,7 +359,7 @@ fn capture_object(
     Ok(())
 }
 
-pub(super) fn copy_verified(
+pub(in crate::network) fn copy_verified(
     input: impl std::io::Read,
     output: &mut impl std::io::Write,
     size: u64,

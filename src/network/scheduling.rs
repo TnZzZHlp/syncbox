@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     time::{Duration, Instant},
 };
@@ -11,7 +12,7 @@ use super::registry::InitialSyncStatus;
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(5);
 pub const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(60);
 pub const IDLE_PEER_INTERVAL: Duration = Duration::from_secs(30);
-pub const MAX_CONCURRENT_PEERS: usize = 2;
+pub const MAX_CONCURRENT_PEERS: usize = 16;
 
 pub fn scan_due(last_scan: Option<Instant>, now: Instant, watching: bool, dirty: bool) -> bool {
     last_scan.is_none_or(|last| {
@@ -29,6 +30,7 @@ pub fn scan_due(last_scan: Option<Instant>, now: Instant, watching: bool, dirty:
 #[derive(Default)]
 pub struct PeerSchedule {
     pub(crate) next_at: Option<Instant>,
+    last_attempt_at: Option<Instant>,
     pub(crate) last_attempted_generation: u64,
     pub(crate) failures: u32,
     pub(crate) last_outcome: Option<PeerSyncOutcome>,
@@ -50,6 +52,7 @@ impl PeerSchedule {
         generation: u64,
         outcome: Option<&SyncOutcome>,
     ) {
+        self.last_attempt_at = Some(now);
         self.last_attempted_generation = generation;
         self.last_outcome =
             outcome
@@ -120,30 +123,27 @@ pub fn select_due_peers(
     schedules: &HashMap<EndpointId, PeerSchedule>,
     now: Instant,
     generation: u64,
+    limit: usize,
+    priority: impl Fn(&EndpointId) -> (bool, u64),
 ) {
-    if candidates.len() <= 1 {
-        candidates.retain(|peer| {
-            schedules
-                .get(peer)
-                .is_none_or(|schedule| schedule.due(now, generation))
+    candidates.retain(|peer| {
+        schedules
+            .get(peer)
+            .is_none_or(|schedule| schedule.due(now, generation))
+    });
+    candidates.sort_by_cached_key(|peer| {
+        let schedule = schedules.get(peer);
+        let last_attempt = schedule.and_then(|schedule| schedule.last_attempt_at);
+        let age = last_attempt.map_or(u64::MAX, |last| {
+            now.saturating_duration_since(last).as_secs() / SYNC_INTERVAL.as_secs()
         });
-        return;
-    }
-    let mut selected: [Option<(Option<Instant>, EndpointId)>; 4] = [None; 4];
-    for &peer in candidates.iter() {
-        let schedule = schedules.get(&peer);
-        if schedule.is_some_and(|schedule| !schedule.due(now, generation)) {
-            continue;
-        }
-        let next_at = schedule.and_then(|schedule| schedule.next_at);
-        if let Some(position) = selected
-            .iter()
-            .position(|entry| entry.is_none_or(|(at, _)| next_at < at))
-        {
-            selected[position..].rotate_right(1);
-            selected[position] = Some((next_at, peer));
-        }
-    }
-    candidates.clear();
-    candidates.extend(selected.into_iter().flatten().map(|(_, peer)| peer));
+        let (direct, bytes_per_second) = priority(peer);
+        (
+            Reverse(age),
+            Reverse(direct),
+            Reverse(bytes_per_second),
+            schedule.and_then(|s| s.next_at),
+        )
+    });
+    candidates.truncate(limit);
 }

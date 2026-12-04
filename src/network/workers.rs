@@ -12,9 +12,11 @@ use super::{
     lifecycle::{MAX_CONCURRENT_SHARES, scan_active_share},
     peer_sessions::{PeerSessions, refresh_peer_status},
     registry::ShareRegistry,
-    scheduling::{MAX_CONCURRENT_PEERS, SYNC_INTERVAL},
+    scheduling::SYNC_INTERVAL,
     state::ActiveShare,
 };
+
+pub(super) const MAX_TOTAL_CONCURRENT_PEERS: usize = 32;
 
 pub(super) async fn run_share_workers(
     endpoint: &Endpoint,
@@ -23,7 +25,7 @@ pub(super) async fn run_share_workers(
     shutdown: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
     let scans = Arc::new(Semaphore::new(MAX_CONCURRENT_SHARES));
-    let peers = Arc::new(Semaphore::new(MAX_CONCURRENT_SHARES * MAX_CONCURRENT_PEERS));
+    let peers = Arc::new(Semaphore::new(MAX_TOTAL_CONCURRENT_PEERS));
     let mut workers = tokio::task::JoinSet::new();
     let mut wakeups = Vec::new();
     for share in registry.values() {

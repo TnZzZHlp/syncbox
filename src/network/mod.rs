@@ -66,7 +66,7 @@ pub const SYNCBOX_ALPN: &[u8] = b"syncbox/2";
 
 pub(crate) const HASH_BUFFER_BYTES: usize = 64 * 1024;
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) const MAX_INCOMING_HANDLERS: usize = 32;
+pub(crate) const MAX_INCOMING_HANDLERS: usize = 64;
 
 pub async fn run(
     paths: DataPaths,
@@ -156,6 +156,7 @@ pub async fn run(
         );
     }
     for share in registry.values() {
+        share.downloads.drain().await;
         let _ = set_stopped(&share);
     }
     info!("synchronization stopped");

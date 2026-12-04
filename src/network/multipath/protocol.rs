@@ -153,6 +153,13 @@ pub(in crate::network) async fn serve_chunk_stream(
                 range,
             } = request;
             let (file, key) = batch.authorize(&range)?;
+            #[cfg(test)]
+            {
+                let budget = share.chunk_read_budget.lock().unwrap().clone();
+                if let Some(budget) = budget {
+                    budget.acquire().await?.forget();
+                }
+            }
             let data = read_source(&batch.root, file, key)?;
             write_json(
                 send,

@@ -1,10 +1,10 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     time::Instant,
 };
 
 use iroh::{
-    EndpointId,
+    EndpointId, TransportAddr,
     endpoint::{Connection, WeakConnectionHandle},
 };
 
@@ -38,6 +38,25 @@ impl PeerConnections {
             .filter_map(live_connection)
             .map(|connection| connection.remote_id())
             .collect()
+    }
+
+    pub(super) fn download_speed(&self, peer: &EndpointId) -> u64 {
+        self.downloads.recent_speed(peer)
+    }
+
+    pub(super) fn priorities(&self) -> HashMap<EndpointId, (bool, u64)> {
+        let mut peers = HashMap::new();
+        for connection in self.handles.values().filter_map(live_connection) {
+            let peer = connection.remote_id();
+            let direct = connection.paths().iter().any(|path| {
+                path.is_selected() && matches!(path.remote_addr(), TransportAddr::Ip(_))
+            });
+            peers
+                .entry(peer)
+                .or_insert_with(|| (false, self.download_speed(&peer)))
+                .0 |= direct;
+        }
+        peers
     }
 
     pub(super) fn snapshots(&mut self, heartbeat: bool) -> Vec<PeerConnectionSnapshot> {

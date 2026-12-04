@@ -20,7 +20,7 @@ mod replica;
 pub(super) use exchange::{Role, synchronize};
 pub(super) use migrate::migrate;
 pub(super) use objects::{ObjectChecks, run_audits};
-pub(super) use replica::resolve;
+pub(super) use replica::{copy_verified, resolve};
 
 pub(super) const VERSION: u16 = 3;
 

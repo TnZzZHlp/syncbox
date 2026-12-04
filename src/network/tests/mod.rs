@@ -103,9 +103,11 @@ pub(super) fn active_share(
         paths,
         share_id: manifest.share_id,
         config: Arc::new(RwLock::new(config)),
-        receive_lock: Arc::new(Mutex::new(())),
+        downloads: Arc::default(),
         chunk_grants: Arc::default(),
         chunk_path_reports: Arc::default(),
+        #[cfg(test)]
+        chunk_read_budget: Arc::default(),
         operation_lock: Arc::new(Mutex::new(())),
         causal_object_gate: Arc::new(tokio::sync::RwLock::new(())),
         causal_objects_dirty: Arc::new(AtomicBool::new(true)),

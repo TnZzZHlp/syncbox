@@ -91,6 +91,21 @@ pub fn ensure_partial_file(path: &Path, offset: u64) -> Result<fs::File> {
     Ok(file)
 }
 
+#[derive(Debug)]
+pub(super) struct PartialHashMismatch(String);
+
+impl std::fmt::Display for PartialHashMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "transfer partial hash does not match its manifest for {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for PartialHashMismatch {}
+
 pub fn verify_partial(path: &Path, file: &TransferFile, buffer: &mut Vec<u8>) -> Result<()> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("unable to inspect transfer partial {}", path.display()))?;
@@ -119,15 +134,7 @@ pub fn verify_partial(path: &Path, file: &TransferFile, buffer: &mut Vec<u8>) ->
                 file.path
             )
         })?;
-        bail!(
-            "transfer partial hash does not match its manifest for {}",
-            file.path
-        );
+        return Err(PartialHashMismatch(file.path.clone()).into());
     }
     Ok(())
-}
-
-pub struct CompletedFile {
-    pub(crate) file: TransferFile,
-    pub(crate) staged_path: PathBuf,
 }

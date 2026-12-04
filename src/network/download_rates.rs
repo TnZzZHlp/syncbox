@@ -4,10 +4,12 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use iroh::EndpointId;
+
+const RATE_EXPIRY: Duration = Duration::from_secs(90);
 
 pub(super) struct DownloadCounter(Arc<AtomicU64>);
 
@@ -26,6 +28,7 @@ impl DownloadCounter {
 struct PeerDownloadRate {
     received: Arc<AtomicU64>,
     bytes_per_second: u64,
+    last_active_rate: Option<(Instant, u64)>,
 }
 
 pub(super) struct DownloadRates {
@@ -61,8 +64,22 @@ impl DownloadRates {
             };
             let rate = u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos();
             peer.bytes_per_second = u64::try_from(rate).unwrap_or(u64::MAX);
-            receiving || bytes > 0
+            if bytes > 0 {
+                peer.last_active_rate = Some((now, peer.bytes_per_second));
+            }
+            receiving
+                || peer
+                    .last_active_rate
+                    .is_some_and(|(at, _)| now.saturating_duration_since(at) < RATE_EXPIRY)
         });
+    }
+
+    pub(super) fn recent_speed(&self, peer: &EndpointId) -> u64 {
+        self.peers
+            .get(peer)
+            .and_then(|rate| rate.last_active_rate)
+            .filter(|(at, _)| at.elapsed() < RATE_EXPIRY)
+            .map_or(0, |(_, speed)| speed)
     }
 
     pub(super) fn bytes_per_second(&self, peer: &EndpointId) -> u64 {

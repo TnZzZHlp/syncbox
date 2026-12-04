@@ -1,6 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
-    fs::{self, File},
+    collections::BTreeSet,
     net::SocketAddr,
     sync::{Arc, atomic::Ordering},
 };
@@ -13,15 +12,13 @@ use tracing::warn;
 use crate::{frame, manifest::causal::State};
 
 use crate::network::{
-    batch::TransferBatch,
-    io::{RecvStream, SendStream, write_json},
-    multipath::{self, BatchId, Session},
+    io::{RecvStream, SendStream, send_while_cancellable, write_json},
+    multipath::{self, BatchId, DownloadCoordinator, Inventory, REQUEST_BYTES, Session},
     peer_directory::{
         advertised_peers, merge_peer_hints_locked, observe_authenticated_peer_locked,
     },
     scheduling::PeerSyncOutcome,
     state::{ActiveShare, update_runtime},
-    transfer::partial_size,
     wire::{
         MAX_CONTROL_FRAME_BYTES, TransferFile, validate_transfer_file_shapes, validate_wire_peers,
     },
@@ -30,7 +27,6 @@ use crate::network::{
 use super::{progress, replica};
 
 const HELLO_BYTES: usize = 32 * 1024;
-const REQUEST_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -232,8 +228,6 @@ async fn exchange_states(
     }
 }
 
-type Inventory = VecDeque<(String, u64)>;
-
 async fn plan_inventory(
     share: &Arc<ActiveShare>,
     remote: &Arc<State>,
@@ -280,23 +274,24 @@ async fn fetch_objects(
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> Result<()> {
-    let share = session.share;
     let mut files = progress::send_while(
         send,
         progress::INTERVAL,
-        plan_inventory(share, remote, hello.digest, hello.ready, local_ready),
+        plan_inventory(
+            session.share,
+            remote,
+            hello.digest,
+            hello.ready,
+            local_ready,
+        ),
     )
     .await?;
     loop {
-        let (remaining, request, receive) = progress::send_while(send, progress::INTERVAL, async {
-            let receive = Arc::clone(&share.receive_lock).lock_owned().await;
-            let share = Arc::clone(share);
-            tokio::task::spawn_blocking(move || {
-                let request = next_request(&share, &mut files)?;
-                Ok::<_, anyhow::Error>((files, request, receive))
-            })
-            .await?
-        })
+        let (remaining, request, batch_guard) = send_while_cancellable(
+            send,
+            progress::INTERVAL,
+            DownloadCoordinator::plan_batch(session, files),
+        )
         .await?;
         files = remaining;
         write_json(send, &request, REQUEST_BYTES).await?;
@@ -304,69 +299,18 @@ async fn fetch_objects(
             return Ok(());
         }
         let batch: BatchId = frame::read_json_with_progress(recv, HELLO_BYTES).await?;
-        let share = Arc::clone(share);
-        progress::send_while(send, progress::INTERVAL, async move {
-            let (receive, completed) = session
-                .download_batch(&hello.direct_addrs, batch, &request, receive)
-                .await?;
-            tokio::task::spawn_blocking(move || {
-                let _receive = receive;
-                for complete in completed {
-                    let file = complete.file;
-                    if !share
-                        .causal_object_checks
-                        .has(&share, &file.sha256, file.size)?
-                    {
-                        let input = File::open(&complete.staged_path)?;
-                        share
-                            .paths
-                            .write_object(share.share_id, &file.sha256, |output| {
-                                replica::copy_verified(input, output, file.size, &file.sha256)
-                            })?;
-                    }
-                    fs::remove_file(&complete.staged_path)?;
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-            .await?
-        })
+        send_while_cancellable(
+            send,
+            progress::INTERVAL,
+            batch_guard.attach_source(
+                batch,
+                session.connection.clone(),
+                hello.direct_addrs.clone(),
+            ),
+        )
         .await?;
         write_json(send, &true, HELLO_BYTES).await?;
     }
-}
-
-fn next_request(share: &Arc<ActiveShare>, files: &mut Inventory) -> Result<Vec<TransferFile>> {
-    let mut request = Vec::new();
-    let mut request_bytes = b"[]".len();
-    let mut batch = TransferBatch::default();
-    while let Some((hash, size)) = files.front() {
-        if share.causal_object_checks.has(share, hash, *size)? {
-            files.pop_front();
-            continue;
-        }
-        let file = TransferFile {
-            path: hash.clone(),
-            sha256: hash.clone(),
-            size: *size,
-            offset: partial_size(share, hash, hash, *size)?,
-        };
-        let next_bytes =
-            request_bytes + usize::from(!request.is_empty()) + serde_json::to_vec(&file)?.len();
-        if next_bytes > REQUEST_BYTES {
-            ensure!(
-                !request.is_empty(),
-                "causal object request entry exceeds its frame limit"
-            );
-            break;
-        }
-        if !batch.try_add(*size) {
-            break;
-        }
-        files.pop_front();
-        request.push(file);
-        request_bytes = next_bytes;
-    }
-    Ok(request)
 }
 
 async fn serve_objects(

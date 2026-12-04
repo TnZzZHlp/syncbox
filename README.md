@@ -17,8 +17,9 @@ Syncbox is a Rust command-line application for synchronizing multiple independen
   selects by biased RTT, not measured file-transfer throughput. The outgoing pool holds at most
   32 peers and evicts only unused connections; active streams retain connection leases.
 - Each share scans and schedules peers independently. Scans are limited to four concurrent shares;
-  outbound peer sessions are limited to eight globally and two per share. A slow peer does not block
-  local scans or another peer's next exchange when a session slot is available.
+  outbound peer sessions are limited to 32 globally and 16 per share. A slow peer does not block
+  local scans or another peer's next exchange when a session slot is available, and multiple peers
+  can concurrently transfer 256 KiB chunks for the same share with cross-peer tail hedging.
 - Independent peer retry backoff with jitter and rotating candidate selection. Connection attempts
   have a 20-second deadline and authentication a 10-second deadline. Blocked network reads and writes
   time out after 60 seconds without progress, rather than imposing a fixed total transfer duration.

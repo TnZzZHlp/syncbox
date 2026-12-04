@@ -7,26 +7,19 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use tokio::sync::OwnedMutexGuard;
 
 use super::{
     super::{
         HASH_BUFFER_BYTES,
+        causal::copy_verified,
         state::ActiveShare,
-        transfer::{
-            CompletedFile, ensure_partial_file, partial_path, partial_size, verify_partial,
-        },
+        transfer::{ensure_partial_file, partial_path, partial_size, verify_partial},
         wire::{TransferFile, validate_transfer_file_shapes},
     },
     scheduler::ChunkKey,
 };
 
-pub(super) struct StagedWriter {
-    files: Vec<StagedFile>,
-    buffer: Vec<u8>,
-}
-
-struct StagedFile {
+pub(super) struct StagedFile {
     file: TransferFile,
     partial: PathBuf,
     prefix: u64,
@@ -34,93 +27,79 @@ struct StagedFile {
     ranges: BTreeMap<u64, u64>,
 }
 
-impl StagedWriter {
-    pub(super) fn new(share: &Arc<ActiveShare>, files: &[TransferFile]) -> Result<Self> {
-        validate_transfer_file_shapes(files)?;
-        let files = files
-            .iter()
-            .map(|file| {
-                let partial = partial_path(share, &file.path, &file.sha256);
-                let available = partial_size(share, &file.path, &file.sha256, file.size)?;
-                ensure!(
-                    available >= file.offset,
-                    "transfer partial no longer contains its resume prefix"
-                );
-                remove_stale_scratch(&partial.with_extension("ranges"))?;
-                ensure_partial_file(&partial, file.offset)?;
-                Ok(StagedFile {
-                    file: file.clone(),
-                    partial,
-                    prefix: file.offset,
-                    scratch: None,
-                    ranges: BTreeMap::new(),
-                })
-            })
-            .collect::<Result<_>>()?;
+impl StagedFile {
+    pub(super) fn new(share: &Arc<ActiveShare>, file: TransferFile) -> Result<Self> {
+        validate_transfer_file_shapes(std::slice::from_ref(&file))?;
+        let partial = partial_path(share, &file.path, &file.sha256);
+        let available = partial_size(share, &file.path, &file.sha256, file.size)?;
+        ensure!(
+            available >= file.offset,
+            "transfer partial no longer contains its resume prefix"
+        );
+        remove_stale_scratch(&partial.with_extension("ranges"))?;
+        ensure_partial_file(&partial, file.offset)?;
         Ok(Self {
-            files,
-            buffer: Vec::new(),
+            prefix: file.offset,
+            file,
+            partial,
+            scratch: None,
+            ranges: BTreeMap::new(),
         })
     }
 
-    pub(super) fn write(&mut self, key: ChunkKey, data: &[u8]) -> Result<()> {
-        let file = &mut self.files[key.file_index];
+    pub(super) const fn complete(&self) -> bool {
+        self.prefix == self.file.size
+    }
+
+    pub(super) fn write(&mut self, key: ChunkKey, data: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
         ensure!(
-            data.len() == key.length as usize,
-            "unexpected staged chunk length"
+            data.len() == key.length as usize
+                && ChunkKey::at(key.object, &self.file, key.offset) == Some(key),
+            "unexpected staged chunk range"
         );
-        if key.offset < file.prefix
-            || file
+        if key.offset < self.prefix
+            || self
                 .ranges
                 .range(..=key.offset)
                 .next_back()
                 .is_some_and(|(_, &end)| end >= key.end())
         {
-            return file.extend_prefix(&mut self.buffer);
+            return self.extend_prefix(buffer);
         }
-        if key.offset == file.prefix {
-            let mut output = ensure_partial_file(&file.partial, file.prefix)?;
-            output.seek(SeekFrom::Start(file.prefix))?;
+        if key.offset == self.prefix {
+            let mut output = ensure_partial_file(&self.partial, self.prefix)?;
+            output.seek(SeekFrom::Start(self.prefix))?;
             output.write_all(data)?;
-            file.prefix = key.end();
+            self.prefix = key.end();
         } else {
-            file.write_ahead(key, data)?;
+            self.write_ahead(key, data)?;
         }
-        file.extend_prefix(&mut self.buffer)
+        self.extend_prefix(buffer)
     }
 
-    pub(super) async fn verify_with_lock(
-        self,
-        receive: OwnedMutexGuard<()>,
-    ) -> Result<(OwnedMutexGuard<()>, Vec<CompletedFile>)> {
-        tokio::task::spawn_blocking(move || {
-            let files = self.verify()?;
-            Ok((receive, files))
-        })
-        .await?
+    pub(super) fn verify(&self) -> Result<()> {
+        ensure!(self.complete(), "transfer completed with missing chunks");
+        ensure_partial_file(&self.partial, self.prefix)?.sync_all()?;
+        verify_partial(&self.partial, &self.file, &mut Vec::new())
     }
 
-    pub(super) fn verify(self) -> Result<Vec<CompletedFile>> {
-        let mut buffer = self.buffer;
-        self.files
-            .into_iter()
-            .map(|file| {
-                ensure!(
-                    file.prefix == file.file.size,
-                    "transfer completed with missing chunks"
-                );
-                ensure_partial_file(&file.partial, file.prefix)?.sync_all()?;
-                verify_partial(&file.partial, &file.file, &mut buffer)?;
-                Ok(CompletedFile {
-                    file: file.file.clone(),
-                    staged_path: file.partial.clone(),
-                })
-            })
-            .collect()
+    pub(super) fn install(self, share: &ActiveShare) -> Result<()> {
+        self.verify()?;
+        let input = File::open(&self.partial)?;
+        share
+            .paths
+            .write_object(share.share_id, &self.file.sha256, |output| {
+                copy_verified(input, output, self.file.size, &self.file.sha256)
+            })?;
+        fs::remove_file(&self.partial)?;
+        Ok(())
     }
-}
 
-impl StagedFile {
+    pub(super) fn discard(self) -> Result<()> {
+        fs::remove_file(&self.partial)?;
+        Ok(())
+    }
+
     fn write_ahead(&mut self, key: ChunkKey, data: &[u8]) -> Result<()> {
         let mut scratch = if let Some(path) = &self.scratch {
             open_scratch(path)?

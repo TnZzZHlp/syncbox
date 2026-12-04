@@ -8,13 +8,26 @@ use super::{
     auth::authenticate_client_stream,
     causal::{self, Role},
     io::{finish_client_stream, write_json},
-    multipath::Session,
+    multipath::{FreshGrantRequired, Session},
     scheduling::PeerSyncOutcome,
     state::ActiveShare,
     wire::{SESSION_MODE_BYTES, SessionMode},
 };
 
 pub async fn sync_with_peer(
+    endpoint: &Endpoint,
+    share: &Arc<ActiveShare>,
+    expected_peer: EndpointId,
+) -> Result<PeerSyncOutcome> {
+    match exchange(endpoint, share, expected_peer).await {
+        Err(error) if error.is::<FreshGrantRequired>() => {
+            exchange(endpoint, share, expected_peer).await
+        }
+        result => result,
+    }
+}
+
+async fn exchange(
     endpoint: &Endpoint,
     share: &Arc<ActiveShare>,
     expected_peer: EndpointId,
@@ -50,7 +63,14 @@ pub async fn sync_with_peer(
         SESSION_MODE_BYTES,
     )
     .await?;
-    let result = causal::synchronize(session, &mut send, &mut recv, Role::Client).await?;
+    let result = match causal::synchronize(session, &mut send, &mut recv, Role::Client).await {
+        Ok(result) => result,
+        Err(error) => {
+            send.reset();
+            recv.stop();
+            return Err(error);
+        }
+    };
     finish_client_stream(&mut send, &mut recv).await?;
     Ok(result)
 }

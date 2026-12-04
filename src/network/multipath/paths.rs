@@ -10,8 +10,7 @@ use iroh::{
     Endpoint, EndpointAddr, RelayMode, TransportAddr,
     endpoint::{Connection, Path as IrohPath, presets},
 };
-use tokio::{task::JoinSet, time::timeout};
-use tracing::debug;
+use tokio::{sync::OwnedSemaphorePermit, task::JoinSet, time::timeout};
 
 use crate::types::ShareConfig;
 
@@ -21,7 +20,7 @@ use super::{
 };
 
 const MAX_DIRECT_ADDRS: usize = 16;
-const MAX_DIRECT_PATHS: usize = 6;
+pub(super) const MAX_DIRECT_PATHS: usize = 6;
 const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(in crate::network) fn validate_direct_addrs(addrs: &[SocketAddr]) -> Result<()> {
@@ -47,76 +46,69 @@ pub(in crate::network) fn direct_addrs(endpoint: &Endpoint) -> Vec<SocketAddr> {
         .collect()
 }
 
-pub(super) struct PathPool {
-    pub(super) paths: Vec<Option<Path>>,
-    pub(super) dialing: JoinSet<(usize, Result<Path>)>,
+pub(super) fn direct_candidates(
+    main: &Connection,
+    addrs: &[SocketAddr],
+) -> impl Iterator<Item = SocketAddr> {
+    let main_addr = (main.paths().len() == 1)
+        .then(|| selected_addr(main))
+        .flatten();
+    let mut seen = HashSet::new();
+    addrs.iter().copied().filter(move |addr| {
+        (cfg!(test) || !addr.ip().is_loopback()) && main_addr != Some(*addr) && seen.insert(*addr)
+    })
 }
 
-impl PathPool {
-    pub(super) fn new(
-        endpoint: &Endpoint,
-        main: &Connection,
-        addrs: &[SocketAddr],
-        config: &Arc<ShareConfig>,
-        id: BatchId,
-    ) -> Self {
-        let local = endpoint.id();
-        let mut paths = vec![Some(Path {
-            local,
-            connection: main.clone(),
-            direct: None,
-            idle: Vec::new(),
-        })];
-        let mut dialing = JoinSet::new();
-        let peer = main.remote_id();
-        let main_paths = main.paths();
-        let main_addr = (main_paths.len() == 1)
-            .then(|| selected_addr(main))
-            .flatten();
-        let mut seen = HashSet::new();
-        for addr in addrs
-            .iter()
-            .copied()
-            .filter(|addr| {
-                (cfg!(test) || !addr.ip().is_loopback())
-                    && main_addr != Some(*addr)
-                    && seen.insert(*addr)
-            })
-            .take(MAX_DIRECT_PATHS)
-        {
-            let index = paths.len();
-            paths.push(None);
-            let secret = endpoint.secret_key().clone();
-            let config = Arc::clone(config);
-            dialing.spawn(async move {
-                let result = async {
-                    let (direct, connection) = timeout(DIRECT_DIAL_TIMEOUT, async {
-                        let bind = if addr.is_ipv4() {
-                            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-                        } else {
-                            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-                        };
-                        let endpoint = Endpoint::builder(presets::Minimal)
-                            .clear_ip_transports().bind_addr(bind)?
-                            .relay_mode(RelayMode::Disabled)
-                            .secret_key(secret).alpns(vec![SYNCBOX_ALPN.to_vec()])
-                            .bind().await?;
-                        let direct = DirectEndpoint { endpoint: Some(endpoint), addr };
-                        let connection = direct.endpoint.as_ref().expect("direct endpoint is bound")
-                            .connect(EndpointAddr::new(peer).with_ip_addr(addr), SYNCBOX_ALPN).await?;
-                        Ok::<_, anyhow::Error>((direct, connection))
-                    }).await.context("direct chunk path dial timed out")??;
-                    ensure!(connection.remote_id() == peer, "unexpected peer on direct chunk path");
-                    let stream = open_chunk_stream(&connection, &config, local, id).await?;
-                    validate_path(&connection, Some(addr))?;
-                    Ok(Path { local, connection, direct: Some(direct), idle: vec![stream] })
-                }.await;
-                debug!(path_id = index, direct_addr = %addr, connected = result.is_ok(), "direct chunk path dial finished");
-                (index, result)
-            });
-        }
-        Self { paths, dialing }
-    }
+pub(super) async fn dial(
+    endpoint: Endpoint,
+    peer: iroh::EndpointId,
+    addr: SocketAddr,
+    config: Arc<ShareConfig>,
+    id: BatchId,
+    permit: OwnedSemaphorePermit,
+) -> Result<Path> {
+    let local = endpoint.id();
+    let (direct, connection) = timeout(DIRECT_DIAL_TIMEOUT, async {
+        let bind = if addr.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        };
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(bind)?
+            .relay_mode(RelayMode::Disabled)
+            .secret_key(endpoint.secret_key().clone())
+            .alpns(vec![SYNCBOX_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let direct = DirectEndpoint {
+            endpoint: Some(endpoint),
+            addr,
+            permit: Some(permit),
+        };
+        let connection = direct
+            .endpoint
+            .as_ref()
+            .expect("direct endpoint is bound")
+            .connect(EndpointAddr::new(peer).with_ip_addr(addr), SYNCBOX_ALPN)
+            .await?;
+        Ok::<_, anyhow::Error>((direct, connection))
+    })
+    .await
+    .context("direct chunk path dial timed out")??;
+    ensure!(
+        connection.remote_id() == peer,
+        "unexpected peer on direct chunk path"
+    );
+    let stream = open_chunk_stream(&connection, &config, local, id).await?;
+    validate_path(&connection, Some(addr))?;
+    Ok(Path {
+        local,
+        connection,
+        direct: Some(direct),
+        idle: vec![stream],
+    })
 }
 
 pub(super) struct Path {
@@ -127,6 +119,15 @@ pub(super) struct Path {
 }
 
 impl Path {
+    pub(super) fn main(endpoint: &Endpoint, connection: Connection) -> Self {
+        Self {
+            local: endpoint.id(),
+            connection,
+            idle: Vec::new(),
+            direct: None,
+        }
+    }
+
     pub(super) fn addr(&self) -> Option<SocketAddr> {
         self.direct.as_ref().map(|direct| direct.addr)
     }
@@ -142,12 +143,17 @@ impl Path {
 struct DirectEndpoint {
     endpoint: Option<Endpoint>,
     addr: SocketAddr,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for DirectEndpoint {
     fn drop(&mut self) {
         if let Some(endpoint) = self.endpoint.take() {
-            tokio::spawn(async move { endpoint.close().await });
+            let permit = self.permit.take();
+            tokio::spawn(async move {
+                endpoint.close().await;
+                drop(permit);
+            });
         }
     }
 }

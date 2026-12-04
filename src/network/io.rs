@@ -35,6 +35,23 @@ pub(super) async fn send_while<T, W: AsyncWrite + Unpin>(
     interval: Duration,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
+    keep_progress(send, interval, work, true).await
+}
+
+pub(super) async fn send_while_cancellable<T, W: AsyncWrite + Unpin>(
+    send: &mut W,
+    interval: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    keep_progress(send, interval, work, false).await
+}
+
+async fn keep_progress<T, W: AsyncWrite + Unpin>(
+    send: &mut W,
+    interval: Duration,
+    work: impl Future<Output = Result<T>>,
+    finish_on_error: bool,
+) -> Result<T> {
     let mut timer = interval_at(Instant::now() + interval, interval);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     tokio::pin!(work);
@@ -48,7 +65,9 @@ pub(super) async fn send_while<T, W: AsyncWrite + Unpin>(
                     send.flush().await
                 };
                 if let Err(error) = progress.await {
-                    let _ = work.await;
+                    if finish_on_error {
+                        let _ = work.await;
+                    }
                     return Err(error).context("unable to send sync progress");
                 }
             }

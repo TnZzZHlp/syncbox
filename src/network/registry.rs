@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::Result;
 use iroh::EndpointId;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tracing::{info, warn};
 
 use crate::{
@@ -22,7 +22,7 @@ use super::{
     causal,
     lifecycle::heartbeat_loop,
     peer_sessions::sync_known_peers,
-    scheduling::initial_sync_status,
+    scheduling::{MAX_CONCURRENT_PEERS, initial_sync_status},
     state::{ActiveShare, ShareRuntime, set_runtime_state, set_stopped},
     transport::{ConnectionPool, bind_endpoint},
 };
@@ -92,14 +92,16 @@ pub async fn attempt_initial_sync(
         }
     };
     let accept_task = super::lifecycle::spawn_chunk_accept_loop(endpoint.clone(), registry.clone());
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_PEERS));
     let result = tokio::select! {
-        result = sync_known_peers(&endpoint, &share) => result,
+        result = sync_known_peers(&endpoint, &share, &permits) => result,
         () = heartbeat_loop(&registry) => unreachable!("heartbeat loop returned"),
     };
     endpoint.close().await;
     if let Err(error) = accept_task.await {
         warn!(%error, "initial synchronization chunk accept loop failed");
     }
+    share.downloads.drain().await;
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => return Err(cleanup_initial_sync_error(&share, error)),
@@ -172,10 +174,12 @@ pub fn load_registry(
                 paths: paths.clone(),
                 share_id: *share_id,
                 config: Arc::new(RwLock::new(config)),
-                receive_lock: Arc::new(Mutex::new(())),
+                downloads: Arc::default(),
                 chunk_grants: Arc::default(),
                 #[cfg(test)]
                 chunk_path_reports: Arc::default(),
+                #[cfg(test)]
+                chunk_read_budget: Arc::default(),
                 operation_lock: Arc::new(Mutex::new(())),
                 causal_object_gate: Arc::new(tokio::sync::RwLock::new(())),
                 causal_objects_dirty: Arc::new(AtomicBool::new(true)),

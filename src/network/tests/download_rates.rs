@@ -22,5 +22,6 @@ fn downloads_are_sampled_independently_even_if_a_transfer_finishes_between_heart
     second_counter.add(4_000);
     rates.sample(started + heartbeat * 2);
     assert_eq!(rates.bytes_per_second(&first), 0);
+    assert_eq!(rates.recent_speed(&first), 3_000);
     assert_eq!(rates.bytes_per_second(&second), 2_000);
 }

@@ -1,9 +1,13 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
 use super::super::wire::TransferFile;
+
+pub(super) type PathId = usize;
+pub(super) type ObjectId = usize;
+pub(super) type SourceId = usize;
 
 pub(super) const MULTIPATH_CHUNK_BYTES: u32 = 256 * 1024;
 const MAX_PREEMPT_ATTEMPTS: usize = 2;
@@ -13,13 +17,13 @@ const ALPHA: f64 = 0.35;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct ChunkKey {
-    pub(super) file_index: usize,
+    pub(super) object: ObjectId,
     pub(super) offset: u64,
     pub(super) length: u32,
 }
 
 impl ChunkKey {
-    pub(super) fn at(file_index: usize, file: &TransferFile, offset: u64) -> Option<Self> {
+    pub(super) fn at(object: usize, file: &TransferFile, offset: u64) -> Option<Self> {
         if !(file.offset..file.size).contains(&offset)
             || !(offset - file.offset).is_multiple_of(u64::from(MULTIPATH_CHUNK_BYTES))
         {
@@ -28,7 +32,7 @@ impl ChunkKey {
         let length = u32::try_from((file.size - offset).min(u64::from(MULTIPATH_CHUNK_BYTES)))
             .expect("chunk length is bounded");
         Some(Self {
-            file_index,
+            object,
             offset,
             length,
         })
@@ -42,14 +46,14 @@ impl ChunkKey {
 #[derive(Clone, Copy)]
 pub(super) struct Assignment {
     pub(super) key: ChunkKey,
-    pub(super) path: usize,
+    pub(super) path: PathId,
     pub(super) id: u64,
     pub(super) started: Instant,
 }
 
 struct InFlight {
     attempts: Vec<Assignment>,
-    tried: u32,
+    tried: HashSet<PathId>,
 }
 
 pub(super) struct PathStats {
@@ -96,8 +100,20 @@ impl PathStats {
         }
     }
 
-    pub(super) const fn failures(&self) -> u32 {
+    pub(super) const fn penalize(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.window = 1;
+    }
+
+    pub(super) fn priority(&self, other: &Self) -> std::cmp::Ordering {
         self.failures
+            .cmp(&other.failures)
+            .then_with(|| match (self.bps, other.bps) {
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(left), Some(right)) => right.total_cmp(&left),
+                (None, None) => std::cmp::Ordering::Equal,
+            })
     }
 
     fn sample(&mut self, length: u32, elapsed: Duration, rtt: Duration) {
@@ -121,72 +137,157 @@ impl PathStats {
     }
 }
 
-pub(super) struct ChunkScheduler<'a> {
-    files: &'a [TransferFile],
-    next_file: usize,
+struct ObjectWork {
+    file: TransferFile,
     next_offset: u64,
+    sources: HashSet<SourceId>,
+    peer_count: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ChunkScheduler {
+    objects: BTreeMap<ObjectId, ObjectWork>,
     retry: VecDeque<ChunkKey>,
     active: HashMap<ChunkKey, InFlight>,
-    pub(super) paths: Vec<PathStats>,
+    paths: HashMap<PathId, (SourceId, PathStats)>,
     next_attempt: u64,
     pub(super) hedges: u64,
 }
 
-impl<'a> ChunkScheduler<'a> {
-    pub(super) fn new(files: &'a [TransferFile], path_count: usize) -> Self {
-        debug_assert!(path_count <= u32::BITS as usize);
-        let mut scheduler = Self {
-            files,
-            next_file: 0,
-            next_offset: files.first().map_or(0, |file| file.offset),
-            retry: VecDeque::new(),
-            active: HashMap::new(),
-            paths: (0..path_count).map(|_| PathStats::default()).collect(),
-            next_attempt: 0,
-            hedges: 0,
-        };
-        scheduler.skip_finished_files();
-        scheduler
+impl ChunkScheduler {
+    pub(super) fn add_path(&mut self, path: PathId, source: SourceId) {
+        self.paths.insert(path, (source, PathStats::default()));
     }
 
-    fn skip_finished_files(&mut self) {
-        while self
-            .files
-            .get(self.next_file)
-            .is_some_and(|file| self.next_offset == file.size)
+    pub(super) fn source(&self, path: PathId) -> SourceId {
+        self.paths[&path].0
+    }
+
+    pub(super) fn stats(&self, path: PathId) -> &PathStats {
+        &self.paths[&path].1
+    }
+
+    pub(super) fn penalize(&mut self, path: PathId) {
+        self.paths.get_mut(&path).expect("path exists").1.penalize();
+    }
+
+    pub(super) fn start_object(&mut self, object: ObjectId, file: TransferFile) {
+        self.objects.insert(
+            object,
+            ObjectWork {
+                next_offset: file.offset,
+                file,
+                sources: HashSet::new(),
+                peer_count: 0,
+            },
+        );
+    }
+
+    pub(super) fn set_sources(
+        &mut self,
+        object: ObjectId,
+        sources: HashSet<SourceId>,
+        peer_count: usize,
+    ) {
+        let work = self.objects.get_mut(&object).expect("object is active");
+        work.sources = sources;
+        work.peer_count = peer_count;
+    }
+
+    pub(super) fn remove_object(&mut self, object: ObjectId) -> Vec<Assignment> {
+        if self.objects.remove(&object).is_none() {
+            return Vec::new();
+        }
+        self.retry.retain(|key| key.object != object);
+        let mut canceled = Vec::new();
+        self.active.retain(|key, active| {
+            if key.object == object {
+                canceled.append(&mut active.attempts);
+                false
+            } else {
+                true
+            }
+        });
+        for attempt in &canceled {
+            self.paths
+                .get_mut(&attempt.path)
+                .expect("path exists")
+                .1
+                .in_flight -= 1;
+        }
+        canceled
+    }
+
+    pub(super) fn remove_path(&mut self, path: PathId) -> Vec<Assignment> {
+        let mut canceled = Vec::new();
+        self.active.retain(|key, active| {
+            active.attempts.retain(|attempt| {
+                if attempt.path == path {
+                    canceled.push(*attempt);
+                    false
+                } else {
+                    true
+                }
+            });
+            if active.attempts.is_empty() {
+                self.retry.push_front(*key);
+                false
+            } else {
+                active.tried.remove(&path);
+                true
+            }
+        });
+        self.paths.remove(&path);
+        canceled
+    }
+
+    pub(super) fn ready_paths(&self) -> Vec<PathId> {
+        let mut ready: Vec<_> = self
+            .paths
+            .keys()
+            .copied()
+            .filter(|&id| self.stats(id).spare() > 0)
+            .collect();
+        ready.sort_unstable_by(|&a, &b| self.stats(a).priority(self.stats(b)).then(a.cmp(&b)));
+        ready
+    }
+
+    fn pending(&mut self, source: SourceId) -> Option<ChunkKey> {
+        if let Some(index) = self
+            .retry
+            .iter()
+            .position(|key| self.objects[&key.object].sources.contains(&source))
         {
-            self.next_file += 1;
-            self.next_offset = self.files.get(self.next_file).map_or(0, |file| file.offset);
+            return self.retry.remove(index);
         }
-    }
-
-    fn pending(&mut self) -> Option<ChunkKey> {
-        if let Some(key) = self.retry.pop_front() {
-            return Some(key);
-        }
-        let key = ChunkKey::at(
-            self.next_file,
-            self.files.get(self.next_file)?,
-            self.next_offset,
-        )?;
-        self.next_offset = key.end();
-        self.skip_finished_files();
+        let (&object, work) = self
+            .objects
+            .iter_mut()
+            .filter(|(_, work)| work.next_offset < work.file.size && work.sources.contains(&source))
+            .min_by_key(|(_, work)| (work.peer_count, work.next_offset == work.file.offset))?;
+        let key = ChunkKey::at(object, &work.file, work.next_offset).expect("valid object offset");
+        work.next_offset = key.end();
         Some(key)
     }
 
+    #[cfg(test)]
     pub(super) fn done(&self) -> bool {
-        self.next_file == self.files.len() && self.retry.is_empty() && self.active.is_empty()
+        self.objects
+            .values()
+            .all(|work| work.next_offset == work.file.size)
+            && self.retry.is_empty()
+            && self.active.is_empty()
     }
 
-    pub(super) fn next_assignment(&mut self, path: usize, now: Instant) -> Option<Assignment> {
-        if self.paths[path].spare() == 0 {
+    pub(super) fn next_assignment(&mut self, path: PathId, now: Instant) -> Option<Assignment> {
+        let (source, stats) = &self.paths[&path];
+        if stats.spare() == 0 {
             return None;
         }
-        let bit = 1_u32 << path;
-        let key = if let Some(key) = self.pending() {
+        let key = if let Some(key) = self.pending(*source) {
             key
         } else {
-            let key = self.hedge(path, bit, now)?;
+            let key = self.hedge(path, now)?;
             self.hedges += 1;
             key
         };
@@ -199,28 +300,31 @@ impl<'a> ChunkScheduler<'a> {
         };
         let active = self.active.entry(key).or_insert_with(|| InFlight {
             attempts: Vec::with_capacity(MAX_PREEMPT_ATTEMPTS),
-            tried: 0,
+            tried: HashSet::new(),
         });
-        active.tried |= bit;
+        active.tried.insert(path);
         active.attempts.push(assignment);
-        self.paths[path].in_flight += 1;
+        self.paths.get_mut(&path).expect("path exists").1.in_flight += 1;
         Some(assignment)
     }
 
-    fn hedge(&self, path: usize, bit: u32, now: Instant) -> Option<ChunkKey> {
-        let fast = &self.paths[path];
+    fn hedge(&self, path: PathId, now: Instant) -> Option<ChunkKey> {
+        let (source, fast) = &self.paths[&path];
         let fast_bps = fast.bps?;
         self.active
             .iter()
             .filter_map(|(&key, active)| {
-                if active.tried & bit != 0 || active.attempts.len() >= MAX_PREEMPT_ATTEMPTS {
+                if !self.objects[&key.object].sources.contains(source)
+                    || active.tried.contains(&path)
+                    || active.attempts.len() >= MAX_PREEMPT_ATTEMPTS
+                {
                     return None;
                 }
                 let fast_eta = fast.eta(key.length)?;
                 let mut eligible = false;
                 let mut remaining = f64::INFINITY;
                 for attempt in &active.attempts {
-                    let incumbent = &self.paths[attempt.path];
+                    let incumbent = self.stats(attempt.path);
                     let elapsed = now.duration_since(attempt.started).as_secs_f64();
                     let expected = incumbent.eta(key.length);
                     let stalled = elapsed > expected.unwrap_or(fast_eta) * 1.5;
@@ -253,10 +357,14 @@ impl<'a> ChunkScheduler<'a> {
         }
         let mut canceled = self.active.remove(&assignment.key)?.attempts;
         for attempt in &canceled {
-            self.paths[attempt.path].in_flight -= 1;
+            self.paths
+                .get_mut(&attempt.path)
+                .expect("path exists")
+                .1
+                .in_flight -= 1;
         }
         canceled.retain(|attempt| attempt.id != assignment.id);
-        let stats = &mut self.paths[assignment.path];
+        let stats = &mut self.paths.get_mut(&assignment.path).expect("path exists").1;
         stats.sample(assignment.key.length, elapsed, rtt);
         stats.completed += 1;
         Some(canceled)
@@ -274,10 +382,9 @@ impl<'a> ChunkScheduler<'a> {
             return;
         };
         active.attempts.swap_remove(index);
-        let stats = &mut self.paths[assignment.path];
+        let stats = &mut self.paths.get_mut(&assignment.path).expect("path exists").1;
         stats.in_flight -= 1;
-        stats.failures += 1;
-        stats.window = 1;
+        stats.penalize();
         if active.attempts.is_empty() {
             self.active.remove(&assignment.key);
             self.retry.push_front(assignment.key);

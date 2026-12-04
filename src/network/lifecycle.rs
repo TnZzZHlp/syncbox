@@ -21,7 +21,7 @@ use super::{
     run_blocking,
     scheduling::scan_due,
     state::{ActiveShare, refresh_heartbeat},
-    workers::run_share_workers,
+    workers::{MAX_TOTAL_CONCURRENT_PEERS, run_share_workers},
 };
 
 pub const MAX_CONCURRENT_SHARES: usize = 4;
@@ -261,6 +261,7 @@ pub async fn wait_for_shutdown_signal() -> Result<()> {
 
 pub async fn run_sync_cycle(endpoint: &Endpoint, registry: &ShareRegistry) {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SHARES));
+    let peers = Arc::new(Semaphore::new(MAX_TOTAL_CONCURRENT_PEERS));
     let mut tasks = tokio::task::JoinSet::new();
     for share in registry.values() {
         let permit = permits
@@ -269,10 +270,11 @@ pub async fn run_sync_cycle(endpoint: &Endpoint, registry: &ShareRegistry) {
             .await
             .expect("share semaphore is never closed");
         let endpoint = endpoint.clone();
+        let peers = Arc::clone(&peers);
         tasks.spawn(async move {
             let _permit = permit;
             let share_id = share.share_id;
-            let result = sync_active_share(&endpoint, &share).await;
+            let result = sync_active_share(&endpoint, &share, &peers).await;
             (share_id, result)
         });
     }
@@ -318,7 +320,11 @@ pub async fn scan_active_share(share: &Arc<ActiveShare>) -> Result<bool> {
     Ok(true)
 }
 
-pub async fn sync_active_share(endpoint: &Endpoint, share: &Arc<ActiveShare>) -> Result<()> {
+async fn sync_active_share(
+    endpoint: &Endpoint,
+    share: &Arc<ActiveShare>,
+    permits: &Arc<Semaphore>,
+) -> Result<()> {
     scan_active_share(share).await?;
-    sync_known_peers(endpoint, share).await.map(|_| ())
+    sync_known_peers(endpoint, share, permits).await.map(|_| ())
 }

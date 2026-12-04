@@ -1,7 +1,6 @@
 use std::{
     collections::{HashSet, VecDeque},
     sync::{Arc, atomic::Ordering},
-    time::Instant,
 };
 
 use anyhow::{Context, Result};
@@ -17,7 +16,7 @@ use crate::types::{RuntimeState, SyncHealth};
 use super::{
     client::sync_with_peer,
     peer_directory::current_known_peers,
-    scheduling::{MAX_CONCURRENT_PEERS, SyncOutcome, select_due_peers, summarize_peer_outcomes},
+    scheduling::{MAX_CONCURRENT_PEERS, SyncOutcome, summarize_peer_outcomes},
     state::{ActiveShare, WINDOWS_SYMLINK_ERROR, update_runtime},
 };
 
@@ -65,11 +64,7 @@ impl PeerSessions {
         if available == 0 {
             return Ok(());
         }
-        for peer in due_peers(share, &self.active)
-            .await?
-            .into_iter()
-            .take(available)
-        {
+        for peer in due_peers(share, &self.active, available).await? {
             self.spawn(endpoint, share, peer, permits);
         }
         Ok(())
@@ -146,6 +141,7 @@ async fn run_peer_session(
 async fn due_peers(
     share: &Arc<ActiveShare>,
     active: &HashSet<EndpointId>,
+    limit: usize,
 ) -> Result<Vec<EndpointId>> {
     let known = current_known_peers(share).await?;
     let mut peers = known.endpoint_ids()?;
@@ -154,7 +150,7 @@ async fn due_peers(
     let mut schedules = share.peer_schedule.lock().await;
     schedules.retain(|peer, _| peers.contains(peer) || active.contains(peer));
     peers.retain(|peer| !active.contains(peer));
-    select_due_peers(&mut peers, &schedules, Instant::now(), generation);
+    share.select_due_peers(&mut peers, &schedules, generation, limit)?;
     drop(schedules);
     Ok(peers)
 }
@@ -212,17 +208,18 @@ pub(super) async fn refresh_peer_status(
 pub(super) async fn sync_known_peers(
     endpoint: &Endpoint,
     share: &Arc<ActiveShare>,
+    permits: &Arc<Semaphore>,
 ) -> Result<SyncOutcome> {
-    let mut pending = VecDeque::from(due_peers(share, &HashSet::new()).await?);
+    let mut pending =
+        VecDeque::from(due_peers(share, &HashSet::new(), MAX_CONCURRENT_PEERS).await?);
     let mut sessions = PeerSessions::default();
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_PEERS));
     let mut failure = None;
     while !pending.is_empty() || !sessions.is_empty() {
         while sessions.len() < MAX_CONCURRENT_PEERS {
             let Some(peer) = pending.pop_front() else {
                 break;
             };
-            sessions.spawn(endpoint, share, peer, &permits);
+            sessions.spawn(endpoint, share, peer, permits);
         }
         if failure.is_none()
             && let Err(error) = refresh_peer_status(share, false, sessions.len()).await

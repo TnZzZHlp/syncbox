@@ -23,6 +23,7 @@ use super::{
     causal::ObjectChecks,
     download_rates::DownloadCounter,
     local::directory_root,
+    multipath::DownloadCoordinator,
     peer_connections::PeerConnections,
     scheduling::{PeerSchedule, SyncOutcome},
     transport::ConnectionPool,
@@ -35,10 +36,12 @@ pub struct ActiveShare {
     pub(crate) paths: DataPaths,
     pub(crate) share_id: ShareId,
     pub(crate) config: Arc<RwLock<ShareConfig>>,
-    pub(crate) receive_lock: Arc<Mutex<()>>,
+    pub(super) downloads: Arc<DownloadCoordinator>,
     pub(super) chunk_grants: Arc<super::multipath::Grants>,
     #[cfg(test)]
     pub(super) chunk_path_reports: Arc<std::sync::Mutex<Vec<Vec<u64>>>>,
+    #[cfg(test)]
+    pub(super) chunk_read_budget: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     pub(crate) operation_lock: Arc<Mutex<()>>,
     pub(super) causal_object_gate: Arc<tokio::sync::RwLock<()>>,
     pub(super) causal_objects_dirty: Arc<AtomicBool>,
@@ -74,6 +77,41 @@ impl ActiveShare {
             .lock()
             .ok()
             .map(|mut runtime| runtime.peers.download_counter(peer))
+    }
+
+    pub(super) fn select_due_peers(
+        &self,
+        candidates: &mut Vec<EndpointId>,
+        schedules: &HashMap<EndpointId, PeerSchedule>,
+        generation: u64,
+        limit: usize,
+    ) -> Result<()> {
+        let runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| anyhow!("runtime status lock was poisoned"))?;
+        let priorities = runtime.peers.priorities();
+        super::scheduling::select_due_peers(
+            candidates,
+            schedules,
+            Instant::now(),
+            generation,
+            limit,
+            |peer| {
+                priorities
+                    .get(peer)
+                    .copied()
+                    .unwrap_or_else(|| (false, runtime.peers.download_speed(peer)))
+            },
+        );
+        drop(runtime);
+        Ok(())
+    }
+
+    pub(super) fn peer_download_speed(&self, peer: &EndpointId) -> u64 {
+        self.runtime
+            .lock()
+            .map_or(0, |runtime| runtime.peers.download_speed(peer))
     }
 
     pub(crate) async fn retry_peers(&self) {

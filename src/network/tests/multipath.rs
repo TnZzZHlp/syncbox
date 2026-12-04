@@ -85,30 +85,188 @@ async fn corrupt_resume_is_not_installed_and_can_be_retried() {
     peers.close().await;
 }
 
-pub(super) struct Peers {
-    endpoints: [Endpoint; 2],
-    pub(super) shares: [Arc<ActiveShare>; 2],
-    handlers: [tokio::task::JoinHandle<()>; 2],
-    _locks: [fs::File; 2],
+const CHUNK: usize = 256 * 1024;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fast_peer_finishes_the_slow_peers_batch() {
+    let peers = Peers::<3>::create().await;
+    let payload = vec![0x12; 32 * CHUNK];
+    let hash = peers.publish("shared", &payload).await;
+    let joiner = &peers.shares[1];
+    let partial = partial_path(joiner, &hash, &hash);
+    let slow = Arc::new(tokio::sync::Semaphore::new(1));
+    *peers.shares[0].chunk_read_budget.lock().unwrap() = Some(Arc::clone(&slow));
+    let fast = async {
+        wait_for_prefix(&partial, CHUNK).await;
+        timeout(Duration::from_secs(10), peers.exchange(1, 2))
+            .await
+            .unwrap()
+            .unwrap();
+    };
+
+    let (slow_result, ()) = tokio::join!(peers.exchange(1, 0), fast);
+    slow_result.unwrap();
+    assert_eq!(
+        fs::read(joiner.local_root().unwrap().join("shared")).unwrap(),
+        payload
+    );
+    let mut counts: Vec<_> = joiner
+        .chunk_path_reports
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|paths| paths.iter().sum::<u64>())
+        .collect();
+    counts.sort_unstable();
+    assert_eq!(counts, [1, 31]);
+    peers.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn surviving_peer_takes_over_an_in_flight_batch() {
+    let peers = Peers::<3>::create().await;
+    let payload = vec![0x34; 12 * CHUNK];
+    let hash = peers.publish("handoff", &payload).await;
+    let joiner = &peers.shares[1];
+    let partial = partial_path(joiner, &hash, &hash);
+    let primary = Arc::new(tokio::sync::Semaphore::new(6));
+    let backup = Arc::new(tokio::sync::Semaphore::new(1));
+    *peers.shares[0].chunk_read_budget.lock().unwrap() = Some(Arc::clone(&primary));
+    *peers.shares[2].chunk_read_budget.lock().unwrap() = Some(Arc::clone(&backup));
+    let takeover = async {
+        wait_for_prefix(&partial, 6 * CHUNK).await;
+        let received = joiner.download_counter(peers.endpoints[2].id()).unwrap();
+        let disconnect = async {
+            timeout(Duration::from_secs(10), async {
+                while received.received() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            peers.endpoints[0].close().await;
+            primary.close();
+            backup.add_permits(12);
+        };
+        let (result, ()) = tokio::join!(peers.exchange(1, 2), disconnect);
+        result.unwrap();
+    };
+
+    let (primary_result, ()) = tokio::join!(peers.exchange(1, 0), takeover);
+    assert!(primary_result.is_err());
+    let object = joiner.paths.object_path(joiner.share_id, &hash).unwrap();
+    assert_eq!(fs::read(object).unwrap(), payload);
+    assert!(!partial.exists());
+    peers.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_batches_install_shared_and_exclusive_objects_without_staging_conflicts() {
+    let peers = Peers::<3>::create().await;
+    let owner = &peers.shares[0];
+    let third = &peers.shares[2];
+    let joiner = &peers.shares[1];
+    let mut files = Vec::new();
+    for index in 1..=20 {
+        let name = format!("shared-{index}");
+        let data = vec![index; CHUNK + 83];
+        fs::write(owner.local_root().unwrap().join(&name), &data).unwrap();
+        files.push((name, data));
+    }
+    scan_locked(owner).unwrap();
+    peers.exchange(2, 0).await.unwrap();
+    for (source, name, byte) in [(owner, "owner-only", 0xa0), (third, "third-only", 0xb0)] {
+        let data = vec![byte; 4 * CHUNK];
+        fs::write(source.local_root().unwrap().join(name), &data).unwrap();
+        scan_locked(source).unwrap();
+        files.push((name.to_owned(), data));
+    }
+
+    let (from_owner, from_third) = tokio::join!(peers.exchange(1, 0), peers.exchange(1, 2));
+    from_owner.unwrap();
+    from_third.unwrap();
+    for (name, data) in files {
+        let hash = hex::encode(Sha256::digest(&data));
+        assert_eq!(
+            fs::read(joiner.local_root().unwrap().join(name)).unwrap(),
+            data
+        );
+        assert_eq!(
+            fs::read(joiner.paths.object_path(joiner.share_id, &hash).unwrap()).unwrap(),
+            data
+        );
+        let partial = partial_path(joiner, &hash, &hash);
+        assert!(!partial.exists());
+        assert!(!partial.with_extension("ranges").exists());
+    }
+    peers.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_multisource_resume_restarts_with_a_fresh_single_source_grant() {
+    let peers = Peers::<3>::create().await;
+    let payload = vec![0x56; 12 * CHUNK];
+    let hash = peers.publish("recover", &payload).await;
+    let owner = &peers.shares[0];
+    let joiner = &peers.shares[1];
+    let partial = partial_path(joiner, &hash, &hash);
+    let bad = owner.paths.object_path(owner.share_id, &hash).unwrap();
+    fs::write(bad, vec![0xaa; payload.len()]).unwrap();
+    fs::write(&partial, &payload[..73]).unwrap();
+    let budget = Arc::new(tokio::sync::Semaphore::new(1));
+    *owner.chunk_read_budget.lock().unwrap() = Some(Arc::clone(&budget));
+
+    let clean = async {
+        wait_for_prefix(&partial, CHUNK + 73).await;
+        let received = joiner.download_counter(peers.endpoints[2].id()).unwrap();
+        let unblock = async {
+            timeout(Duration::from_secs(10), async {
+                while received.received() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            budget.add_permits(64);
+        };
+        tokio::join!(peers.exchange(1, 2), unblock).0
+    };
+    let (_corrupt_result, clean_result) = tokio::join!(peers.exchange(1, 0), clean);
+    clean_result.unwrap();
+    assert_eq!(
+        fs::read(joiner.local_root().unwrap().join("recover")).unwrap(),
+        payload
+    );
+    assert!(!partial.exists());
+    assert!(!partial.with_extension("ranges").exists());
+    peers.close().await;
+}
+
+async fn wait_for_prefix(path: &Path, minimum: usize) {
+    timeout(Duration::from_secs(10), async {
+        while fs::metadata(path).map_or(true, |metadata| metadata.len() < minimum as u64) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+pub(super) struct Peers<const N: usize = 2> {
+    endpoints: [Endpoint; N],
+    pub(super) shares: [Arc<ActiveShare>; N],
+    handlers: [tokio::task::JoinHandle<()>; N],
+    _locks: [fs::File; N],
     temp: TempDir,
 }
 
-impl Peers {
+impl Peers<2> {
     pub(super) async fn new() -> Self {
-        let temp = TempDir::new().unwrap();
-        let owner_root = temp.path().join("owner");
-        let joiner_root = temp.path().join("joiner");
-        fs::create_dir(&owner_root).unwrap();
-        fs::write(owner_root.join("baseline"), b"baseline").unwrap();
-        let owner = App::with_paths(DataPaths::from_root(temp.path().join("owner-state")));
-        let joiner = App::with_paths(DataPaths::from_root(temp.path().join("joiner-state")));
-        let registration = owner.init(&owner_root, None).unwrap();
-        joiner
-            .register_join(&registration.ticket, &joiner_root)
-            .unwrap();
-        let peers = Self::start(temp, registration.share_id).await;
-        peers.sync().await.unwrap();
-        peers
+        Self::create().await
+    }
+
+    pub(super) async fn sync(&self) -> anyhow::Result<PeerSyncOutcome> {
+        self.exchange(1, 0).await
     }
 
     pub(super) async fn restart_migrated(self, creator_available: bool) -> Self {
@@ -131,22 +289,64 @@ impl Peers {
         }
         Self::start(temp, share_id).await
     }
+}
+
+impl Peers<3> {
+    async fn publish(&self, name: &str, data: &[u8]) -> String {
+        let owner = &self.shares[0];
+        fs::write(owner.local_root().unwrap().join(name), data).unwrap();
+        scan_locked(owner).unwrap();
+        self.exchange(2, 0).await.unwrap();
+        self.shares[1].chunk_path_reports.lock().unwrap().clear();
+        hex::encode(Sha256::digest(data))
+    }
+}
+
+impl<const N: usize> Peers<N> {
+    async fn create() -> Self {
+        let temp = TempDir::new().unwrap();
+        let owner_root = temp.path().join("owner");
+        fs::create_dir(&owner_root).unwrap();
+        fs::write(owner_root.join("baseline"), b"baseline").unwrap();
+        let owner = App::with_paths(DataPaths::from_root(temp.path().join("owner-state")));
+        let registration = owner.init(&owner_root, None).unwrap();
+        for name in ["joiner", "third"].into_iter().take(N - 1) {
+            let joiner = App::with_paths(DataPaths::from_root(
+                temp.path().join(format!("{name}-state")),
+            ));
+            joiner
+                .register_join(&registration.ticket, &temp.path().join(name))
+                .unwrap();
+        }
+        let peers = Self::start(temp, registration.share_id).await;
+        for joiner in 1..N {
+            peers.exchange(joiner, 0).await.unwrap();
+        }
+        peers
+    }
 
     async fn start(temp: TempDir, share_id: ShareId) -> Self {
         let lookup = MemoryLookup::new();
         let mut nodes = Vec::new();
-        for name in ["owner-state", "joiner-state"] {
+        for name in ["owner-state", "joiner-state", "third-state"]
+            .into_iter()
+            .take(N)
+        {
             let paths = DataPaths::from_root(temp.path().join(name));
             let key = identity::load_existing(&paths)
                 .unwrap()
                 .unwrap()
                 .secret_key();
-            let ep = Endpoint::builder(presets::Minimal)
+            let builder = Endpoint::builder(presets::Minimal)
                 .clear_ip_transports()
                 .bind_addr((Ipv4Addr::LOCALHOST, 0))
-                .unwrap()
-                .bind_addr((Ipv6Addr::LOCALHOST, 0))
-                .unwrap()
+                .unwrap();
+            let builder = if N == 2 {
+                builder.bind_addr((Ipv6Addr::LOCALHOST, 0)).unwrap()
+            } else {
+                builder
+            };
+            let ep = builder
                 .secret_key(key)
                 .address_lookup(lookup.clone())
                 .alpns(vec![SYNCBOX_ALPN.to_vec()])
@@ -166,23 +366,33 @@ impl Peers {
             let handler = spawn_accept_loop(ep.clone(), registry);
             nodes.push((ep, share, handler, lock));
         }
-        let [
-            (owner_ep, owner_share, owner_handler, owner_lock),
-            (joiner_ep, joiner_share, joiner_handler, joiner_lock),
-        ] = nodes.try_into().ok().unwrap();
+        let mut endpoints = Vec::new();
+        let mut shares = Vec::new();
+        let mut handlers = Vec::new();
+        let mut locks = Vec::new();
+        for (endpoint, share, handler, lock) in nodes {
+            endpoints.push(endpoint);
+            shares.push(share);
+            handlers.push(handler);
+            locks.push(lock);
+        }
         Self {
-            endpoints: [owner_ep, joiner_ep],
-            shares: [owner_share, joiner_share],
-            handlers: [owner_handler, joiner_handler],
-            _locks: [owner_lock, joiner_lock],
+            endpoints: endpoints.try_into().ok().unwrap(),
+            shares: shares.try_into().ok().unwrap(),
+            handlers: handlers.try_into().ok().unwrap(),
+            _locks: locks.try_into().ok().unwrap(),
             temp,
         }
     }
 
-    pub(super) async fn sync(&self) -> anyhow::Result<PeerSyncOutcome> {
+    async fn exchange(&self, receiver: usize, source: usize) -> anyhow::Result<PeerSyncOutcome> {
         timeout(
             Duration::from_secs(60),
-            sync_with_peer(&self.endpoints[1], &self.shares[1], self.endpoints[0].id()),
+            sync_with_peer(
+                &self.endpoints[receiver],
+                &self.shares[receiver],
+                self.endpoints[source].id(),
+            ),
         )
         .await
         .unwrap()
@@ -193,11 +403,19 @@ impl Peers {
     }
 
     async fn stop(self) -> TempDir {
+        for share in &self.shares {
+            if let Some(budget) = share.chunk_read_budget.lock().unwrap().as_ref() {
+                budget.close();
+            }
+        }
         for endpoint in self.endpoints {
             endpoint.close().await;
         }
         for handler in self.handlers {
             handler.await.unwrap();
+        }
+        for share in &self.shares {
+            share.downloads.drain().await;
         }
         self.temp
     }

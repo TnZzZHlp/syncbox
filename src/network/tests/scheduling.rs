@@ -106,7 +106,14 @@ fn offline_peer_retries_preserve_an_idle_peers_success() {
         .or_insert_with(PeerSchedule::default)
         .after_attempt(now, 0, None);
     let mut candidates = vec![online, offline];
-    select_due_peers(&mut candidates, &schedules, now + Duration::from_secs(6), 0);
+    select_due_peers(
+        &mut candidates,
+        &schedules,
+        now + Duration::from_secs(6),
+        0,
+        MAX_CONCURRENT_PEERS,
+        |_| (false, 0),
+    );
     assert_eq!(candidates, vec![offline]);
     schedules
         .get_mut(&offline)
@@ -116,22 +123,38 @@ fn offline_peer_retries_preserve_an_idle_peers_success() {
 }
 
 #[test]
-fn peer_selection_reaches_nodes_beyond_the_first_four() {
-    let peers: Vec<_> = (1..=6)
+fn peer_selection_reaches_nodes_beyond_the_first_sixteen() {
+    let peers: Vec<_> = (1..=20)
         .map(|seed| SecretKey::from_bytes(&[seed; 32]).public())
         .collect();
     let now = Instant::now();
     let mut schedules = HashMap::new();
     let mut first = peers.clone();
-    select_due_peers(&mut first, &schedules, now, 0);
+    select_due_peers(
+        &mut first,
+        &schedules,
+        now,
+        0,
+        MAX_CONCURRENT_PEERS,
+        |peer| (true, u64::from(*peer == peers[2])),
+    );
+    assert_eq!(first.len(), 16);
+    assert_eq!(first[0], peers[2]);
     for peer in first {
         let mut schedule = PeerSchedule::default();
         schedule.after_attempt(now, 0, None);
         schedules.insert(peer, schedule);
     }
     let mut next = peers.clone();
-    select_due_peers(&mut next, &schedules, now + Duration::from_secs(31), 0);
-    assert_eq!(&next[..2], &peers[4..]);
+    select_due_peers(
+        &mut next,
+        &schedules,
+        now + Duration::from_secs(31),
+        0,
+        MAX_CONCURRENT_PEERS,
+        |peer| (true, u64::from(*peer == peers[2])),
+    );
+    assert_eq!(&next[..4], &peers[16..]);
 }
 
 #[test]
@@ -152,18 +175,16 @@ fn peer_selection_preserves_priority_and_stable_ties_at_the_limit() {
             1 => Some(now.checked_sub(Duration::from_secs(1)).unwrap()),
             _ => Some(now.checked_sub(Duration::from_secs(2)).unwrap()),
         };
-        schedules.insert(
-            peer,
-            PeerSchedule {
-                next_at,
-                last_attempted_generation: 1,
-                ..PeerSchedule::default()
-            },
-        );
+        let mut schedule = PeerSchedule::default();
+        schedule.next_at = next_at;
+        schedule.last_attempted_generation = 1;
+        schedules.insert(peer, schedule);
     }
     let mut selected = peers.clone();
-    select_due_peers(&mut selected, &schedules, now, 1);
-    assert_eq!(selected, [peers[3], peers[6], peers[7], peers[0]]);
+    select_due_peers(&mut selected, &schedules, now, 1, 4, |peer| {
+        (*peer == peers[6], u64::from(*peer == peers[0]))
+    });
+    assert_eq!(selected, [peers[6], peers[0], peers[3], peers[7]]);
 }
 
 #[test]
