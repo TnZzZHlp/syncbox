@@ -146,9 +146,6 @@ pub(in crate::network) async fn run_audits(endpoint: Endpoint, registry: ShareRe
             if endpoint.is_closed() {
                 return;
             }
-            if !share.config().is_ok_and(|config| config.causal) {
-                continue;
-            }
             if let Err(error) = audit_share(&endpoint, &share, &mut batches).await {
                 warn!(share_id = %share.share_id, error = %format_args!("{error:#}"), "causal object audit failed");
             }

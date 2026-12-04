@@ -3,8 +3,8 @@ use crate::{app::App, manifest::causal::Value, network::causal::scan_locked};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_peers_restart_in_causal_mode_without_conflicts_or_object_downloads() {
-    let peers = Peers::new(false).await;
-    let [owner, joiner] = &peers.shares;
+    let peers = Peers::new().await;
+    let [owner, _] = &peers.shares;
     let share_id = owner.share_id;
     let root = owner.local_root().unwrap();
     let nested = root.join("nested");
@@ -21,26 +21,23 @@ async fn legacy_peers_restart_in_causal_mode_without_conflicts_or_object_downloa
         fs::set_permissions(root.join("nested/large"), fs::Permissions::from_mode(0o640)).unwrap();
         fs::set_permissions(nested, fs::Permissions::from_mode(0o750)).unwrap();
     }
-    scan_and_save(owner, &owner.config().unwrap()).unwrap();
-    let legacy_download = joiner.download_counter(owner.local_endpoint_id).unwrap();
-    let before = legacy_download.received();
+    scan_locked(owner).unwrap();
     peers.sync().await.unwrap();
-    assert_eq!(legacy_download.received() - before, 5 * 1024 * 1024);
 
     let original = peers.shares.each_ref().map(|share| {
         let config = share.config().unwrap();
-        assert!(config.initial_sync_complete && !config.causal);
+        assert!(config.initial_sync_complete);
         (
             config,
             fs::read(share.paths.share_known_peers(share_id)).unwrap(),
             share.local_endpoint_id,
         )
     });
-    let peers = peers.restart_migrated().await;
+    let peers = peers.restart_migrated(true).await;
     let [owner, joiner] = &peers.shares;
     for ((old, known, endpoint), share) in original.into_iter().zip(&peers.shares) {
         let migrated = share.config().unwrap();
-        assert!(migrated.causal);
+        assert!(migrated.causal && !migrated.managed);
         assert_eq!(migrated.share_id, share_id);
         assert_eq!(migrated.share_secret, old.share_secret);
         assert_eq!(migrated.local_directory, old.local_directory);
@@ -85,13 +82,17 @@ async fn legacy_peers_restart_in_causal_mode_without_conflicts_or_object_downloa
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn migrated_joiner_keeps_unsynced_edits_and_publishes_new_files() {
-    let peers = Peers::new(false).await;
+async fn migrated_peers_keep_unsynced_edits_and_new_files_without_the_creator() {
+    let peers = Peers::new().await;
     let joiner_root = peers.shares[1].local_root().unwrap();
     fs::write(joiner_root.join("baseline"), b"edited offline").unwrap();
     fs::write(joiner_root.join("new"), b"new offline").unwrap();
 
-    let peers = peers.restart_migrated().await;
+    let peers = peers.restart_migrated(false).await;
+    for share in &peers.shares {
+        let store = share.paths.load_causal(share.share_id).unwrap();
+        assert!(!store.ready && store.migration_pending);
+    }
     peers.sync().await.unwrap();
     peers.sync().await.unwrap();
     for share in &peers.shares {
@@ -119,11 +120,20 @@ fn failed_migration_leaves_legacy_config_and_manifest_intact_and_can_retry() {
     let temp = TempDir::new().unwrap();
     let app = App::with_paths(DataPaths::from_root(temp.path().join("data")));
     let root = temp.path().join("shared");
-    let share = app.init_legacy(&root, None).unwrap().share_id;
+    let share = app.init(&root, None).unwrap().share_id;
     let paths = app.paths();
     fs::write(root.join("local"), b"not in the stored manifest").unwrap();
     let config_path = paths.share_config(share);
-    let legacy = fs::read(&config_path).unwrap();
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["causal"] = false.into();
+    config["managed"] = true.into();
+    let legacy = serde_json::to_vec(&config).unwrap();
+    fs::write(&config_path, &legacy).unwrap();
+    fs::remove_file(paths.share_dir(share).join("causal.json")).unwrap();
+    fs::remove_dir(paths.share_dir(share).join("objects")).unwrap();
+    let obsolete = paths.share_dir(share).join("management.json");
+    fs::write(&obsolete, b"obsolete control state").unwrap();
     let manifest_path = paths.share_manifest(share);
     let manifest = fs::read(&manifest_path).unwrap();
     let blocked = paths.share_dir(share).join("migration-manifest.json");
@@ -142,6 +152,7 @@ fn failed_migration_leaves_legacy_config_and_manifest_intact_and_can_retry() {
     fs::remove_dir(blocked).unwrap();
     assert!(app.scan(&share.to_string()).unwrap().changed);
     assert!(paths.load_config(share).unwrap().causal);
+    assert!(!obsolete.exists());
     assert!(
         paths
             .load_manifest(share)

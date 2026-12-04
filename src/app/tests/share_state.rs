@@ -11,7 +11,7 @@ fn init_registers_state_outside_the_shared_directory() {
     assert!(!root.join(".syncbox").exists());
     assert!(app.paths().share_config(result.share_id).exists());
     assert!(app.paths().share_manifest(result.share_id).exists());
-    assert!(app.paths().share_clock(result.share_id).exists());
+    assert!(app.paths().load_causal(result.share_id).is_ok());
     assert!(app.paths().share_known_peers(result.share_id).exists());
     assert!(app.paths().share_runtime_status(result.share_id).exists());
 }

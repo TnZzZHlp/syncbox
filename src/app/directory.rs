@@ -29,14 +29,6 @@ pub fn ensure_directory_isolated_from_data_root(
             data_root.display()
         );
     }
-    if let Some(authority) = paths.control_root() {
-        let authority = canonical_or_projected_path(authority)?;
-        if local_directory.starts_with(&authority) || authority.starts_with(local_directory) {
-            bail!(
-                "local directory overlaps SYNCBOX_CONTROL_DIR; choose a different shared directory"
-            );
-        }
-    }
     Ok(())
 }
 

@@ -15,7 +15,7 @@ use crate::{frame, manifest::causal::State};
 use crate::network::{
     batch::TransferBatch,
     io::{RecvStream, SendStream, write_json},
-    multipath::{self, BatchId, ChunkSourceKind, Session},
+    multipath::{self, BatchId, Session},
     peer_directory::{
         advertised_peers, merge_peer_hints_locked, observe_authenticated_peer_locked,
     },
@@ -32,10 +32,12 @@ use super::{progress, replica};
 const HELLO_BYTES: usize = 32 * 1024;
 const REQUEST_BYTES: usize = 64 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hello {
     ready: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    migration_pending: bool,
     digest: [u8; 32],
     peers: Vec<String>,
     direct_addrs: Vec<SocketAddr>,
@@ -59,19 +61,42 @@ pub(in crate::network) async fn synchronize(
         connection,
     } = session;
     let peer = connection.remote_id();
-    let ((_pin, local, local_ready, local_digest), remote_hello) =
+    let ((_pin, mut local, mut hello), mut remote_hello) =
         progress::ordered(send, recv, HELLO_BYTES, role, async {
             let pin = share.causal_object_gate.read().await;
             let (state, hello) =
                 prepare_hello(share, connection, multipath::direct_addrs(endpoint)).await?;
-            Ok(((pin, state, hello.ready, hello.digest), hello))
+            Ok(((pin, state, hello.clone()), hello))
         })
         .await?;
-    validate_wire_peers(&remote_hello.peers)?;
-    multipath::validate_direct_addrs(&remote_hello.direct_addrs)?;
+    validate_hello(&remote_hello)?;
+    if !hello.ready
+        && !remote_hello.ready
+        && (hello.migration_pending || remote_hello.migration_pending)
+    {
+        let seed = hello.migration_pending
+            && (!remote_hello.migration_pending || share.local_endpoint_id < peer);
+        ((local, hello), remote_hello) = progress::ordered(send, recv, HELLO_BYTES, role, async {
+            if seed {
+                let operation = Arc::clone(&share.operation_lock).lock_owned().await;
+                let share = Arc::clone(share);
+                tokio::task::spawn_blocking(move || {
+                    let _operation = operation;
+                    replica::bootstrap_migration(&share)
+                })
+                .await??;
+            }
+            let (state, hello) = prepare_hello(share, connection, hello.direct_addrs).await?;
+            Ok(((state, hello.clone()), hello))
+        })
+        .await?;
+        validate_hello(&remote_hello)?;
+    }
+    let local_ready = hello.ready;
+    let local_digest = hello.digest;
     let both_unready = !local_ready && !remote_hello.ready;
     if both_unready {
-        warn!(share_id = %share.share_id, %peer, "neither replica is ready; waiting for a ready peer (for a newly migrated share, start its original creator)");
+        warn!(share_id = %share.share_id, %peer, "neither replica is ready; waiting for a ready peer");
     }
     if both_unready || (local_ready && remote_hello.ready && local_digest == remote_hello.digest) {
         let operation = Arc::clone(&share.operation_lock).lock_owned().await;
@@ -83,7 +108,6 @@ pub(in crate::network) async fn synchronize(
         .await??;
         return Ok(PeerSyncOutcome {
             pending_downloads: usize::from(both_unready),
-            pending_updates: 0,
         });
     }
     let remote = Arc::new(exchange_states(send, recv, &local, role).await?);
@@ -108,10 +132,16 @@ pub(in crate::network) async fn synchronize(
         acknowledged,
         "peer did not acknowledge causal synchronization"
     );
-    Ok(PeerSyncOutcome {
-        pending_downloads,
-        pending_updates: 0,
-    })
+    Ok(PeerSyncOutcome { pending_downloads })
+}
+
+fn validate_hello(hello: &Hello) -> Result<()> {
+    ensure!(
+        !(hello.ready && hello.migration_pending),
+        "ready peer advertised a pending migration"
+    );
+    validate_wire_peers(&hello.peers)?;
+    multipath::validate_direct_addrs(&hello.direct_addrs)
 }
 
 async fn prepare_hello(
@@ -144,6 +174,7 @@ async fn prepare_hello(
         };
         let hello = Hello {
             ready,
+            migration_pending: store.migration_pending,
             digest: state.digest()?,
             peers: advertised_peers(&share, connection.remote_id())?,
             direct_addrs,
@@ -276,13 +307,7 @@ async fn fetch_objects(
         let share = Arc::clone(share);
         progress::send_while(send, progress::INTERVAL, async move {
             let (receive, completed) = session
-                .download_batch(
-                    &hello.direct_addrs,
-                    batch,
-                    &request,
-                    ChunkSourceKind::CausalObject,
-                    receive,
-                )
+                .download_batch(&hello.direct_addrs, batch, &request, receive)
                 .await?;
             tokio::task::spawn_blocking(move || {
                 let _receive = receive;
@@ -369,10 +394,7 @@ async fn serve_objects(
                 "peer requested an unknown or duplicate content object"
             );
         }
-        let grant =
-            share
-                .chunk_grants
-                .pull(peer, ChunkSourceKind::CausalObject, root.clone(), &request)?;
+        let grant = share.chunk_grants.pull(peer, root.clone(), &request)?;
         write_json(send, &grant.id, HELLO_BYTES).await?;
         ensure!(
             frame::read_json_with_progress::<_, bool>(recv, HELLO_BYTES).await?,

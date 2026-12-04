@@ -15,24 +15,22 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     identity,
-    manifest::{MAX_MANIFEST_ENTRIES, Manifest, current_time_ms, scan_manifest},
+    manifest::{MAX_MANIFEST_ENTRIES, Manifest, ScanHashes, current_time_ms, scan_live_manifest},
     network,
     storage::{DataPaths, MANIFEST_MAX_BYTES},
     ticket::ShareTicket,
     types::{
-        ClockState, FORMAT_VERSION, KnownPeers, PeerRecord, RuntimeState, RuntimeStatus,
-        ShareConfig, ShareId, ShareIdentity, SyncHealth, endpoint_id_string, parse_endpoint_id,
+        FORMAT_VERSION, KnownPeers, PeerRecord, RuntimeState, RuntimeStatus, ShareConfig, ShareId,
+        ShareIdentity, SyncHealth, endpoint_id_string, parse_endpoint_id,
     },
 };
 
 mod conflicts;
 pub(crate) mod directory;
-mod maintenance;
 mod peers;
 mod status;
 
 pub use conflicts::ConflictVersion;
-pub use maintenance::MaintenanceCommand;
 pub use peers::{PeerDetails, PeersReport, SharePeers};
 pub use status::{STATUS_HEARTBEAT_STALE_MS, ShareStatus, StatusReport};
 
@@ -73,23 +71,6 @@ impl App {
         requested_directory: &Path,
         requested_name: Option<&str>,
     ) -> Result<InitResult> {
-        self.init_with_mode(requested_directory, requested_name, true)
-    }
-
-    pub fn init_legacy(
-        &self,
-        requested_directory: &Path,
-        requested_name: Option<&str>,
-    ) -> Result<InitResult> {
-        self.init_with_mode(requested_directory, requested_name, false)
-    }
-
-    fn init_with_mode(
-        &self,
-        requested_directory: &Path,
-        requested_name: Option<&str>,
-        causal: bool,
-    ) -> Result<InitResult> {
         let local_directory = normalize_local_directory(requested_directory)?;
         self.ensure_directory_isolated_from_data_root(&local_directory)?;
         let _registry_lock = self.paths.acquire_registry_lock()?;
@@ -106,13 +87,12 @@ impl App {
         let share_identity = self.new_unused_share_identity()?;
         let now_ms = current_time_ms();
         let name = determine_share_name(&local_directory, requested_name)?;
-        let initial_manifest = Manifest::empty(share_identity.share_id, now_ms);
-        let scanned = scan_manifest(
+        let manifest = scan_live_manifest(
             &local_directory,
-            &initial_manifest,
-            ClockState::new(),
+            share_identity.share_id,
             &endpoint_id,
             now_ms,
+            &mut ScanHashes::default(),
         )?;
 
         let config = ShareConfig {
@@ -125,28 +105,19 @@ impl App {
             initial_peers: vec![endpoint_id_string(&endpoint_id)],
             initial_sync_complete: true,
             managed: false,
-            causal,
+            causal: true,
         };
         let peers = KnownPeers::empty();
         let mut runtime = RuntimeStatus::stopped(now_ms);
         runtime.last_scan_at_ms = Some(now_ms);
-        runtime.pending_updates = scanned.changes;
+        runtime.pending_updates = manifest.entry_count();
+        self.paths
+            .create_share_state(&config, &manifest, &peers, &runtime)?;
 
-        // Publish all per-share state together, with the HLC already advanced before its
-        // manifest is made visible.
-        self.paths.create_share_state(
-            &config,
-            &scanned.manifest,
-            &scanned.clock,
-            &peers,
-            &runtime,
-        )?;
-
-        let ticket = ShareTicket::with_mode(
+        let ticket = ShareTicket::new(
             share_identity.share_id,
             share_identity.share_secret,
             vec![endpoint_id],
-            causal,
         )?
         .encode()?;
         Ok(InitResult {
@@ -155,7 +126,7 @@ impl App {
             local_directory,
             endpoint_id,
             ticket,
-            files: scanned.files,
+            files: manifest.entries.len(),
         })
     }
 
@@ -168,11 +139,10 @@ impl App {
         let ticket = ShareTicket::parse(ticket_text)?;
         let local_directory = normalize_local_directory(requested_directory)?;
         self.ensure_directory_isolated_from_data_root(&local_directory)?;
-        if ticket.is_causal()
-            && fs::read_dir(&local_directory)?
-                .next()
-                .transpose()?
-                .is_some()
+        if fs::read_dir(&local_directory)?
+            .next()
+            .transpose()?
+            .is_some()
         {
             bail!("causal shares must be joined into an empty directory");
         }
@@ -226,7 +196,7 @@ impl App {
             // files that happened to be in a join target from being published prematurely.
             initial_sync_complete: false,
             managed: false,
-            causal: ticket.is_causal(),
+            causal: true,
         };
         let manifest = Manifest::empty(ticket.share_id, now_ms);
         let mut runtime = RuntimeStatus::stopped(now_ms);
@@ -234,7 +204,7 @@ impl App {
         runtime.health = SyncHealth::Offline;
 
         self.paths
-            .create_share_state(&config, &manifest, &ClockState::new(), &peers, &runtime)?;
+            .create_share_state(&config, &manifest, &peers, &runtime)?;
 
         Ok(JoinResult {
             name,
@@ -264,9 +234,6 @@ impl App {
         };
         if share_ids.is_empty() {
             return Ok(RunCommandResult { shares_started: 0 });
-        }
-        if self.paths.control_root().is_some() {
-            self.validate_control_root()?;
         }
         for share_id in &share_ids {
             let config = self.paths.load_config(*share_id)?;
@@ -306,16 +273,10 @@ impl App {
         };
         let config = self.paths.load_config(share_id)?;
         self.ensure_directory_isolated_from_data_root(&config_directory(&config)?)?;
-        let _control_lock = if self.paths.control_root().is_some() {
-            self.validate_control_root()?;
-            Some(self.paths.acquire_control_lock(share_id)?)
-        } else {
-            None
-        };
-        if config.managed || self.paths.load_management(share_id)?.is_some() {
-            bail!("managed shares must scan through syncbox run");
-        }
-        if config.causal && !config.initial_sync_complete {
+        if config.causal
+            && !config.initial_sync_complete
+            && !self.paths.load_causal(share_id)?.migration_pending
+        {
             bail!(
                 "share {share_id} has not received its first remote manifest; run syncbox run first"
             );
@@ -326,7 +287,6 @@ impl App {
         Ok(ScanCommandResult {
             share_id,
             files,
-            tombstones: 0,
             changed: changed > 0 || !config.causal,
         })
     }
@@ -339,13 +299,8 @@ impl App {
             .iter()
             .map(|peer| parse_endpoint_id(peer))
             .collect::<Result<Vec<_>>>()?;
-        let ticket = ShareTicket::with_mode(
-            config.share_id,
-            config.share_secret,
-            initial_peers,
-            config.causal,
-        )?
-        .encode()?;
+        let ticket =
+            ShareTicket::new(config.share_id, config.share_secret, initial_peers)?.encode()?;
         Ok(TicketResult { share_id, ticket })
     }
 
@@ -371,7 +326,6 @@ impl App {
             self.paths.load_causal(share_id)?;
         }
         self.paths.load_manifest(share_id)?;
-        self.paths.load_clock(share_id)?;
         self.paths.load_known_peers(share_id)?;
         self.paths.load_runtime_status(share_id)?;
         Ok(())
@@ -605,7 +559,6 @@ pub struct RemoveCommandResult {
 pub struct ScanCommandResult {
     pub share_id: ShareId,
     pub files: usize,
-    pub tombstones: usize,
     pub changed: bool,
 }
 

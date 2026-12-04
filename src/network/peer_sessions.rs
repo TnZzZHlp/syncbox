@@ -16,10 +16,9 @@ use crate::types::{RuntimeState, SyncHealth};
 
 use super::{
     client::sync_with_peer,
-    maintenance::outbound_members,
     peer_directory::current_known_peers,
     scheduling::{MAX_CONCURRENT_PEERS, SyncOutcome, select_due_peers, summarize_peer_outcomes},
-    state::{ActiveShare, WINDOWS_SYMLINK_ERROR, unsupported_symlink_count, update_runtime},
+    state::{ActiveShare, WINDOWS_SYMLINK_ERROR, update_runtime},
 };
 
 type Completion = std::result::Result<(EndpointId, bool), JoinError>;
@@ -125,7 +124,6 @@ async fn run_peer_session(
     let outcome = result.as_ref().ok().map(|outcome| SyncOutcome {
         connected: true,
         pending_downloads: outcome.pending_downloads,
-        pending_updates: outcome.pending_updates,
         ..SyncOutcome::default()
     });
     share
@@ -133,7 +131,7 @@ async fn run_peer_session(
         .await;
     match result {
         Ok(outcome) => {
-            info!(share_id = %share.share_id, peer_endpoint_id = %peer, pending_downloads = outcome.pending_downloads, pending_updates = outcome.pending_updates, "peer synchronization completed");
+            info!(share_id = %share.share_id, peer_endpoint_id = %peer, pending_downloads = outcome.pending_downloads, "peer synchronization completed");
             (peer, true)
         }
         Err(error) => {
@@ -150,11 +148,7 @@ async fn due_peers(
     active: &HashSet<EndpointId>,
 ) -> Result<Vec<EndpointId>> {
     let known = current_known_peers(share).await?;
-    let mut peers = if share.managed {
-        outbound_members(share)?
-    } else {
-        known.endpoint_ids()?
-    };
+    let mut peers = known.endpoint_ids()?;
     peers.retain(|peer| *peer != share.local_endpoint_id);
     let generation = share.manifest_generation.load(Ordering::Relaxed);
     let mut schedules = share.peer_schedule.lock().await;
@@ -172,29 +166,21 @@ pub(super) async fn refresh_peer_status(
 ) -> Result<SyncOutcome> {
     let schedules = share.peer_schedule.lock().await;
     let mut outcome = summarize_peer_outcomes(&schedules);
-    outcome.unsupported_items = unsupported_symlink_count(&share.manifest_snapshot()?.manifest);
+    if cfg!(windows) {
+        outcome.unsupported_items = share
+            .paths
+            .load_causal(share.share_id)?
+            .state
+            .unsupported_items();
+    }
     let generation = share.manifest_generation.load(Ordering::Relaxed);
     let confirmed = schedules.values().any(|schedule| {
         schedule.last_outcome.is_some() && schedule.last_attempted_generation == generation
     });
     let failed = schedules.values().any(|schedule| schedule.failures > 0);
-    if share.managed && outbound_members(share)?.is_empty() {
-        update_runtime(share, |status, _| {
-            if status.state == RuntimeState::Starting {
-                status.state = RuntimeState::WaitingForPeers;
-                status.health = SyncHealth::Offline;
-            }
-        })?;
-        return Ok(outcome);
-    }
     let (state, health) = if outcome.unsupported_items > 0 && outcome.connected {
         (RuntimeState::Degraded, SyncHealth::Error)
-    } else if outcome.connected
-        && confirmed
-        && in_flight == 0
-        && outcome.pending_downloads == 0
-        && outcome.pending_updates == 0
-    {
+    } else if outcome.connected && confirmed && in_flight == 0 && outcome.pending_downloads == 0 {
         (RuntimeState::Running, SyncHealth::Synchronized)
     } else if outcome.connected || in_flight > 0 {
         (RuntimeState::Synchronizing, SyncHealth::Pending)
@@ -205,7 +191,9 @@ pub(super) async fn refresh_peer_status(
         status.state = state;
         status.health = health;
         status.pending_downloads = outcome.pending_downloads;
-        status.pending_updates = outcome.pending_updates;
+        if confirmed {
+            status.pending_updates = 0;
+        }
         if synchronized {
             status.last_sync_at_ms = Some(now_ms);
         }

@@ -98,7 +98,7 @@ pub(super) fn install(
     for (path, existing) in removals {
         with_parent_access(share, &root, path, || {
             guard_current(&root, path, existing.as_ref())?;
-            remove_stage(&safe_local_path(&root, path, false)?)
+            remove_stage(&safe_local_path(&root, path)?)
         })?;
     }
     for (path, permissions, existing) in &dirs {
@@ -140,7 +140,7 @@ pub(super) fn install(
         if let Some(permissions) = permissions {
             with_parent_access(share, &root, path, || {
                 guard_current(&root, path, existing.as_ref())?;
-                let path = safe_local_path(&root, path, false)?;
+                let path = safe_local_path(&root, path)?;
                 change_directory_mode(&path, permissions)
             })?;
         }
@@ -237,7 +237,7 @@ pub(super) fn values_match(left: Option<&Value>, right: Option<&Value>) -> bool 
 
 fn guard_current(root: &Path, path: &str, expected: Option<&Value>) -> Result<()> {
     guard_leaf_name(root, path)?;
-    let target = safe_local_path(root, path, false)?;
+    let target = safe_local_path(root, path)?;
     let metadata = match fs::symlink_metadata(&target) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -357,7 +357,7 @@ fn kind(value: Option<&Value>) -> Option<std::mem::Discriminant<Value>> {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn guard_leaf_name(root: &Path, path: &str) -> Result<()> {
-    let target = safe_local_path(root, path, false)?;
+    let target = safe_local_path(root, path)?;
     match fs::symlink_metadata(&target) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -479,7 +479,7 @@ impl<'a> Staging<'a> {
             share,
             root,
             path,
-            target: safe_local_path(root, path, false)?,
+            target: safe_local_path(root, path)?,
             private: share
                 .paths
                 .share_tmp_dir(share.share_id)

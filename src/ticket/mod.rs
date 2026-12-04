@@ -26,34 +26,17 @@ impl ShareTicket {
     pub fn new(
         share_id: ShareId,
         share_secret: ShareSecret,
-        initial_peers: Vec<EndpointId>,
-    ) -> Result<Self> {
-        Self::with_mode(share_id, share_secret, initial_peers, false)
-    }
-
-    pub(crate) fn with_mode(
-        share_id: ShareId,
-        share_secret: ShareSecret,
         mut initial_peers: Vec<EndpointId>,
-        causal: bool,
     ) -> Result<Self> {
         initial_peers.sort_by_key(std::string::ToString::to_string);
         let ticket = Self {
-            protocol_version: if causal {
-                CAUSAL_TICKET_VERSION
-            } else {
-                TICKET_PROTOCOL_VERSION
-            },
+            protocol_version: CAUSAL_TICKET_VERSION,
             share_id,
             share_secret,
             initial_peers,
         };
         ticket.validate()?;
         Ok(ticket)
-    }
-
-    pub(crate) const fn is_causal(&self) -> bool {
-        self.protocol_version == CAUSAL_TICKET_VERSION
     }
 
     pub fn validate(&self) -> Result<()> {

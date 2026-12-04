@@ -16,12 +16,11 @@ use tracing::{error, warn};
 use super::{
     HANDSHAKE_TIMEOUT, MAX_INCOMING_HANDLERS, diagnostics,
     incoming::{StreamLimits, handle_incoming},
-    maintenance::drive,
     peer_sessions::sync_known_peers,
     registry::ShareRegistry,
     run_blocking,
     scheduling::scan_due,
-    state::{ActiveShare, refresh_heartbeat, scan_and_save},
+    state::{ActiveShare, refresh_heartbeat},
     workers::run_share_workers,
 };
 
@@ -298,43 +297,25 @@ pub async fn run_sync_cycle(endpoint: &Endpoint, registry: &ShareRegistry) {
 }
 
 pub async fn scan_active_share(share: &Arc<ActiveShare>) -> Result<bool> {
-    if !share.managed {
-        return scan_active_share_locked(share).await;
+    let due = scan_due(
+        *share.last_scan.lock().await,
+        Instant::now(),
+        share.watcher_active.load(Ordering::Acquire),
+        share.scan_dirty.load(Ordering::Acquire),
+    );
+    if !due {
+        return Ok(false);
     }
-    let _management = share.management_gate.lock().await;
-    drive(share).await
-}
-
-pub(super) async fn scan_active_share_locked(share: &Arc<ActiveShare>) -> Result<bool> {
-    let config = share.config()?;
-    if config.initial_sync_complete || config.causal {
-        let due = scan_due(
-            *share.last_scan.lock().await,
-            Instant::now(),
-            share.watcher_active.load(Ordering::Acquire),
-            share.scan_dirty.load(Ordering::Acquire),
-        );
-        if due {
-            share.scan_dirty.swap(false, Ordering::AcqRel);
-            // Keep the operation lock held while blocking work runs; a detached blocking task
-            // could outlive a cancelled synchronization cycle during shutdown.
-            let _operation_lock = share.operation_lock.lock().await;
-            let result = run_blocking(|| {
-                if config.causal {
-                    super::causal::scan_locked(share).map(drop)
-                } else {
-                    scan_and_save(share, &config)
-                }
-            });
-            if let Err(error) = result {
-                share.scan_dirty.store(true, Ordering::Release);
-                return Err(error);
-            }
-            *share.last_scan.lock().await = Some(Instant::now());
-            return Ok(true);
-        }
+    share.scan_dirty.swap(false, Ordering::AcqRel);
+    // Keep the operation lock held while blocking work runs; a detached blocking task
+    // could outlive a cancelled synchronization cycle during shutdown.
+    let _operation_lock = share.operation_lock.lock().await;
+    if let Err(error) = run_blocking(|| super::causal::scan_locked(share)) {
+        share.scan_dirty.store(true, Ordering::Release);
+        return Err(error);
     }
-    Ok(false)
+    *share.last_scan.lock().await = Some(Instant::now());
+    Ok(true)
 }
 
 pub async fn sync_active_share(endpoint: &Endpoint, share: &Arc<ActiveShare>) -> Result<()> {

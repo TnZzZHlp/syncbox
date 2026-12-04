@@ -52,11 +52,7 @@ impl App {
             .paths
             .try_acquire_share_lock(share)?
             .ok_or_else(|| anyhow!("stop synchronization for this share before adding a peer"))?;
-        let config = self.paths.load_config(share)?;
-        ensure!(
-            !config.managed,
-            "this share uses a fixed maintenance roster"
-        );
+        self.paths.load_config(share)?;
         ensure!(
             endpoint != self.inspection_endpoint_id(&[share])?,
             "cannot add the local device as a peer"

@@ -1,7 +1,4 @@
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{cell::RefCell, collections::BTreeMap};
 
 use anyhow::{Result, anyhow, bail};
 use iroh::EndpointId;
@@ -9,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{HlcTimestamp, ShareId};
 
-use super::merge::validate_manifest_hierarchy;
 use super::{
     LEGACY_MANIFEST_FORMAT_VERSION, MANIFEST_FORMAT_VERSION, MAX_MANIFEST_ENTRIES,
     PREVIOUS_MANIFEST_FORMAT_VERSION, path::validate_manifest_path,
@@ -34,8 +30,8 @@ pub struct Manifest {
     #[serde(default)]
     pub symlinks: BTreeMap<String, SymlinkEntry>,
     pub tombstones: BTreeMap<String, Tombstone>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub management_epoch: Option<(ShareId, u64)>,
+    #[serde(default, skip_serializing)]
+    pub(crate) management_epoch: Option<(ShareId, u64)>,
 }
 
 impl Manifest {
@@ -119,19 +115,6 @@ impl Manifest {
             .saturating_add(self.tombstones.len())
     }
 
-    pub fn record(&self, path: &str) -> Option<ManifestRecordRef<'_>> {
-        if let Some(entry) = self.entries.get(path) {
-            return Some(ManifestRecordRef::File(entry));
-        }
-        if let Some(entry) = self.directories.get(path) {
-            return Some(ManifestRecordRef::Directory(entry));
-        }
-        if let Some(entry) = self.symlinks.get(path) {
-            return Some(ManifestRecordRef::Symlink(entry));
-        }
-        self.tombstones.get(path).map(ManifestRecordRef::Tombstone)
-    }
-
     pub(crate) fn paths(&self) -> impl Iterator<Item = &String> {
         self.entries
             .keys()
@@ -139,89 +122,40 @@ impl Manifest {
             .chain(self.symlinks.keys())
             .chain(self.tombstones.keys())
     }
-
-    pub fn all_paths(&self) -> BTreeSet<String> {
-        self.paths().cloned().collect()
-    }
-
-    /// Hashes only synchronized state. Scan timestamps and local filesystem mtimes are excluded
-    /// because peers can legitimately record different values for the same synchronized content.
-    pub fn sync_digest(&self, expected_share_id: ShareId) -> Result<[u8; 32]> {
-        self.validate(expected_share_id)?;
-        Ok(self.sync_digest_after_validation())
-    }
-
-    /// Computes the digest without validation. The caller must validate the manifest first.
-    pub(crate) fn sync_digest_after_validation(&self) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"syncbox-manifest-digest-v1\0");
-        hasher.update(&self.format_version.to_be_bytes());
-        hasher.update(self.share_id.as_bytes());
-
-        update_digest_len(&mut hasher, self.entries.len());
-        for (path, entry) in &self.entries {
-            update_digest_bytes(&mut hasher, path.as_bytes());
-            hasher.update(&entry.size.to_be_bytes());
-            update_digest_bytes(&mut hasher, entry.sha256.as_bytes());
-            update_digest_permissions(&mut hasher, entry.permissions);
-            update_digest_timestamp(&mut hasher, entry.version);
-        }
-
-        update_digest_len(&mut hasher, self.directories.len());
-        for (path, entry) in &self.directories {
-            update_digest_bytes(&mut hasher, path.as_bytes());
-            update_digest_permissions(&mut hasher, entry.permissions);
-            update_digest_timestamp(&mut hasher, entry.version);
-        }
-
-        update_digest_len(&mut hasher, self.symlinks.len());
-        for (path, entry) in &self.symlinks {
-            update_digest_bytes(&mut hasher, path.as_bytes());
-            update_digest_bytes(&mut hasher, entry.target.as_bytes());
-            update_digest_timestamp(&mut hasher, entry.version);
-        }
-
-        update_digest_len(&mut hasher, self.tombstones.len());
-        for (path, tombstone) in &self.tombstones {
-            update_digest_bytes(&mut hasher, path.as_bytes());
-            update_digest_timestamp(&mut hasher, tombstone.version);
-        }
-
-        *hasher.finalize().as_bytes()
-    }
 }
 
-fn update_digest_len(hasher: &mut blake3::Hasher, length: usize) {
-    hasher.update(
-        &u64::try_from(length)
-            .expect("manifest lengths fit in u64")
-            .to_be_bytes(),
-    );
-}
-
-fn update_digest_bytes(hasher: &mut blake3::Hasher, value: &[u8]) {
-    update_digest_len(hasher, value.len());
-    hasher.update(value);
-}
-
-fn update_digest_permissions(hasher: &mut blake3::Hasher, permissions: Option<u16>) {
-    match permissions {
-        Some(permissions) => {
-            hasher.update(&[1]);
-            hasher.update(&permissions.to_be_bytes());
-        }
-        None => {
-            hasher.update(&[0]);
-        }
+fn validate_manifest_hierarchy(manifest: &Manifest) -> Result<()> {
+    if manifest.entries.is_empty() && manifest.symlinks.is_empty() && manifest.tombstones.is_empty()
+    {
+        return Ok(());
     }
-}
-
-fn update_digest_timestamp(hasher: &mut blake3::Hasher, timestamp: HlcTimestamp) {
-    let mut bytes = [0_u8; 44];
-    bytes[..8].copy_from_slice(&timestamp.wall_ms.to_be_bytes());
-    bytes[8..12].copy_from_slice(&timestamp.counter.to_be_bytes());
-    bytes[12..].copy_from_slice(&timestamp.author);
-    hasher.update(&bytes);
+    let mut previous_path: &str = "";
+    for path in manifest
+        .entries
+        .keys()
+        .chain(manifest.directories.keys())
+        .chain(manifest.symlinks.keys())
+    {
+        let mut shared_ancestors = true;
+        for (separator, _) in path.match_indices('/') {
+            if shared_ancestors {
+                shared_ancestors = previous_path.as_bytes().get(..=separator)
+                    == Some(&path.as_bytes()[..=separator]);
+                if shared_ancestors {
+                    continue;
+                }
+            }
+            let ancestor = &path[..separator];
+            if manifest.entries.contains_key(ancestor) || manifest.symlinks.contains_key(ancestor) {
+                bail!("manifest live path has a descendant: {ancestor}");
+            }
+            if manifest.tombstones.contains_key(ancestor) {
+                bail!("manifest has a live path below a tombstone: {ancestor}");
+            }
+        }
+        previous_path = path;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -318,46 +252,4 @@ pub fn validate_permissions(permissions: Option<u16>) -> Result<()> {
         bail!("manifest permissions contain unsupported bits");
     }
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-pub enum ManifestRecordRef<'a> {
-    File(&'a ManifestEntry),
-    Directory(&'a DirectoryEntry),
-    Symlink(&'a SymlinkEntry),
-    Tombstone(&'a Tombstone),
-}
-
-impl ManifestRecordRef<'_> {
-    pub const fn version(self) -> HlcTimestamp {
-        match self {
-            Self::File(entry) => entry.version,
-            Self::Directory(entry) => entry.version,
-            Self::Symlink(entry) => entry.version,
-            Self::Tombstone(tombstone) => tombstone.version,
-        }
-    }
-
-    pub const fn is_tombstone(self) -> bool {
-        matches!(self, Self::Tombstone(_))
-    }
-}
-
-#[derive(Clone)]
-pub enum ManifestRecord {
-    File(ManifestEntry),
-    Directory(DirectoryEntry),
-    Symlink(SymlinkEntry),
-    Tombstone(Tombstone),
-}
-
-impl ManifestRecord {
-    pub const fn version(&self) -> HlcTimestamp {
-        match self {
-            Self::File(entry) => entry.version,
-            Self::Directory(entry) => entry.version,
-            Self::Symlink(entry) => entry.version,
-            Self::Tombstone(tombstone) => tombstone.version,
-        }
-    }
 }

@@ -22,7 +22,7 @@ pub(super) use migrate::migrate;
 pub(super) use objects::{ObjectChecks, run_audits};
 pub(super) use replica::resolve;
 
-pub(super) const VERSION: u16 = 2;
+pub(super) const VERSION: u16 = 3;
 
 fn read_causal_tree(share: &ActiveShare, root: &Path) -> Result<Manifest> {
     let mut hashes = share

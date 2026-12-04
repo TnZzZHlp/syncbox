@@ -57,19 +57,22 @@ fn init_and_status_keep_state_outside_the_shared_directory() {
 }
 
 #[test]
-fn run_upgrades_legacy_in_place_but_inspection_does_not() {
+fn run_upgrades_managed_legacy_in_place_but_inspection_does_not() {
     let temporary = TempDir::new().unwrap();
     let data = temporary.path().join("data");
     let shared = temporary.path().join("shared");
+    let control = temporary.path().join("control");
+    fs::create_dir(&control).unwrap();
     let command = || {
         let mut command = syncbox();
         command
             .env("SYNCBOX_DATA_DIR", &data)
-            .env_remove("SYNCBOX_CONTROL_DIR");
+            .env("SYNCBOX_CONTROL_DIR", &control)
+            .env_remove("SYNCBOX_AUTHORITY_DIR");
         command
     };
     command()
-        .args(["init", "--legacy", shared.to_str().unwrap()])
+        .args(["init", shared.to_str().unwrap()])
         .assert()
         .success();
     fs::write(shared.join("local"), b"legacy file").unwrap();
@@ -86,7 +89,19 @@ fn run_upgrades_legacy_in_place_but_inspection_does_not() {
     let share_id = share.file_name();
     let share_id = share_id.to_str().unwrap();
     let config = share.path().join("config.json");
-    let original = fs::read(&config).unwrap();
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    legacy["causal"] = json!(false);
+    legacy["managed"] = json!(true);
+    let original = serde_json::to_vec(&legacy).unwrap();
+    fs::write(&config, &original).unwrap();
+    fs::remove_dir_all(share.path().join("objects")).unwrap();
+    fs::remove_file(share.path().join("causal.json")).unwrap();
+    let manifest_path = share.path().join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["management_epoch"] = json!([share_id, 3]);
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let obsolete = control.join(format!("{share_id}.p2p.json"));
+    fs::write(&obsolete, b"obsolete control state").unwrap();
     command().args(["status", share_id]).assert().success();
     command().args(["ticket", share_id]).assert().success();
     assert!(fs::read(&config).unwrap() == original);
@@ -98,6 +113,11 @@ fn run_upgrades_legacy_in_place_but_inspection_does_not() {
         .success();
     let updated: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
     assert_eq!(updated["causal"], true);
+    assert!(updated.get("managed").is_none());
+    assert_eq!(updated["share_secret"], legacy["share_secret"]);
+    assert!(!obsolete.exists());
+    let manifest: Value = serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
+    assert!(manifest.get("management_epoch").is_none());
     assert_eq!(updated["share_id"], share_id);
     assert_eq!(
         fs::read_dir(share.path().join("objects")).unwrap().count(),
@@ -109,44 +129,6 @@ fn run_upgrades_legacy_in_place_but_inspection_does_not() {
         fs::read_link(shared.join("link")).unwrap(),
         std::path::Path::new("../outside")
     );
-}
-
-#[test]
-fn maintenance_accepts_the_complete_p2p_roster() {
-    let temporary = TempDir::new().unwrap();
-    let data = temporary.path().join("data");
-    let control = temporary.path().join("control");
-    let shared = temporary.path().join("shared");
-    let command = || {
-        let mut command = syncbox();
-        command
-            .env("SYNCBOX_DATA_DIR", &data)
-            .env("SYNCBOX_CONTROL_DIR", &control);
-        command
-    };
-    command()
-        .args(["init", "--legacy", shared.to_str().unwrap()])
-        .assert()
-        .success();
-    let output = command().args(["status", "--json"]).assert().success();
-    let status: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
-    let share = &status["shares"][0];
-    let share_id = share["share_id"].as_str().unwrap();
-    let local = share["endpoint_id"].as_str().unwrap();
-    let other = iroh::SecretKey::generate().public().to_string();
-    command()
-        .args([
-            "maintenance",
-            share_id,
-            "configure",
-            "--member",
-            local,
-            "--member",
-            &other,
-        ])
-        .assert()
-        .success();
-    assert!(control.join(format!("{share_id}.p2p.json")).is_file());
 }
 
 #[test]

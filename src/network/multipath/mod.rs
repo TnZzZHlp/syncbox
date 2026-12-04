@@ -9,7 +9,6 @@ mod tests;
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -25,7 +24,7 @@ use super::{run_blocking, state::ActiveShare, transfer::CompletedFile, wire::Tra
 use paths::{Path, PathPool, open_chunk_stream, rtt, validate_path};
 pub(super) use paths::{direct_addrs, validate_direct_addrs};
 use protocol::ChunkStream;
-pub(super) use protocol::{BatchId, ChunkSourceKind, Grants, serve_chunk_stream};
+pub(super) use protocol::{BatchId, Grants, serve_chunk_stream};
 use scheduler::{Assignment, ChunkScheduler};
 use staging::StagedWriter;
 
@@ -36,14 +35,9 @@ pub(super) struct Session<'a> {
     pub(super) connection: &'a Connection,
 }
 
-enum Operation {
-    Pull(ChunkSourceKind, StagedWriter),
-    Push(Arc<PathBuf>),
-}
-
 struct ChunkResult {
     stream: ChunkStream,
-    data: Option<Vec<u8>>,
+    data: Vec<u8>,
     elapsed: Duration,
     rtt: Duration,
 }
@@ -54,31 +48,11 @@ impl Session<'_> {
         addrs: &[SocketAddr],
         id: BatchId,
         files: &[TransferFile],
-        kind: ChunkSourceKind,
         receive: OwnedMutexGuard<()>,
     ) -> Result<(OwnedMutexGuard<()>, Vec<CompletedFile>)> {
-        let writer = run_blocking(|| StagedWriter::new(self.share, files))?;
-        let mut operation = Operation::Pull(kind, writer);
-        self.transfer(addrs, id, files, &mut operation).await?;
-        let Operation::Pull(_, writer) = operation else {
-            unreachable!()
-        };
+        let mut writer = run_blocking(|| StagedWriter::new(self.share, files))?;
+        self.transfer(addrs, id, files, &mut writer).await?;
         writer.verify_with_lock(receive).await
-    }
-
-    pub(super) async fn upload_batch(
-        self,
-        addrs: &[SocketAddr],
-        id: BatchId,
-        files: &[TransferFile],
-    ) -> Result<()> {
-        self.transfer(
-            addrs,
-            id,
-            files,
-            &mut Operation::Push(Arc::new(self.share.local_root()?)),
-        )
-        .await
     }
 
     async fn transfer(
@@ -86,7 +60,7 @@ impl Session<'_> {
         addrs: &[SocketAddr],
         id: BatchId,
         files: &[TransferFile],
-        operation: &mut Operation,
+        writer: &mut StagedWriter,
     ) -> Result<()> {
         if files.iter().all(|file| file.offset == file.size) {
             return Ok(());
@@ -132,8 +106,7 @@ impl Session<'_> {
                     let Some(assignment) = scheduler.next_assignment(index, Instant::now()) else {
                         continue;
                     };
-                    let transfer =
-                        ChunkTransfer::new(path, &config, id, files, assignment, operation);
+                    let transfer = ChunkTransfer::new(path, &config, id, files, assignment);
                     let handle = tasks.spawn(async move { (assignment, transfer.run().await) });
                     attempts.insert(assignment.id, handle);
                     dispatched = true;
@@ -180,11 +153,9 @@ impl Session<'_> {
                                     handle.abort();
                                 }
                             }
-                            if let (Operation::Pull(_, writer), Some(data)) = (&mut *operation, data) {
-                                run_blocking(|| writer.write(assignment.key, &data))?;
-                                if let Some(download) = &download {
-                                    download.add(data.len());
-                                }
+                            run_blocking(|| writer.write(assignment.key, &data))?;
+                            if let Some(download) = &download {
+                                download.add(data.len());
                             }
                             pool.paths[assignment.path].as_mut().expect("assigned path is ready").idle.push(stream);
                         }
@@ -233,12 +204,6 @@ struct ChunkTransfer {
     batch: BatchId,
     file: TransferFile,
     key: scheduler::ChunkKey,
-    operation: ChunkOperation,
-}
-
-enum ChunkOperation {
-    Pull(ChunkSourceKind),
-    Push(Arc<PathBuf>),
 }
 
 impl ChunkTransfer {
@@ -248,7 +213,6 @@ impl ChunkTransfer {
         batch: BatchId,
         files: &[TransferFile],
         assignment: Assignment,
-        operation: &Operation,
     ) -> Self {
         Self {
             connection: path.connection.clone(),
@@ -259,10 +223,6 @@ impl ChunkTransfer {
             batch,
             file: files[assignment.key.file_index].clone(),
             key: assignment.key,
-            operation: match operation {
-                Operation::Pull(kind, _) => ChunkOperation::Pull(*kind),
-                Operation::Push(root) => ChunkOperation::Push(Arc::clone(root)),
-            },
         }
     }
 
@@ -275,13 +235,7 @@ impl ChunkTransfer {
             }
         };
         let started = Instant::now();
-        let data = match self.operation {
-            ChunkOperation::Pull(kind) => Some(stream.pull(kind, &self.file, self.key).await?),
-            ChunkOperation::Push(root) => {
-                stream.push(&root, &self.file, self.key).await?;
-                None
-            }
-        };
+        let data = stream.pull(&self.file, self.key).await?;
         validate_path(&self.connection, self.addr)?;
         Ok(ChunkResult {
             stream,

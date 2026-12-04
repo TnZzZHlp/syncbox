@@ -2,7 +2,7 @@
 //!
 //! The engine is split into small private modules:
 //!
-//! - `state`: per-share runtime state, manifest cache, and runtime status persistence.
+//! - `state`: per-share runtime state and status persistence.
 //! - `registry`: share lookup, initial-sync handoff, and registry loading.
 //! - `scheduling`: peer retry scheduling and scan cadence decisions.
 //! - `lifecycle`: watchers, accept loop, sync cycles, and shutdown.
@@ -10,8 +10,8 @@
 //! - `incoming`: inbound connection and stream handling.
 //! - `auth`: per-stream HMAC authentication and ML-KEM key exchange.
 //! - `pq`: authenticated encryption records for control and chunk streams.
-//! - `wire`: versioned protocol messages, their validation, and JSON frames.
-//! - `transfer`: transfer planning, chunk streaming, and remote apply.
+//! - `wire`: session modes, pull descriptors, and validation.
+//! - `transfer`: resumable partial files and content verification.
 //! - `local`: shared-directory path, permission, and staged-write helpers.
 //! - `transport`, `io`, `diagnostics`, `connectivity`: Iroh plumbing.
 
@@ -40,7 +40,6 @@ mod incoming;
 mod io;
 mod lifecycle;
 mod local;
-mod maintenance;
 mod multipath;
 mod peer_connections;
 mod peer_directory;
@@ -90,13 +89,8 @@ pub async fn run(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    drop(registry_lock);
-    let _control_locks = share_ids
-        .iter()
-        .filter(|_| paths.control_root().is_some())
-        .map(|&share_id| paths.acquire_control_lock(share_id))
-        .collect::<Result<Vec<_>>>()?;
     let registry = load_registry(&paths, identity.endpoint_id(), &share_ids)?;
+    drop(registry_lock);
     if registry.shares.is_empty() {
         return Ok(());
     }

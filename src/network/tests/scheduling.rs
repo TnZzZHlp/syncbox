@@ -55,7 +55,7 @@ fn idle_peer_schedule_preserves_change_and_pending_work_latency() {
         1,
         Some(&SyncOutcome {
             connected: true,
-            pending_updates: 1,
+            pending_downloads: 1,
             ..SyncOutcome::default()
         }),
     );
@@ -194,7 +194,7 @@ fn initial_sync_status_distinguishes_pending_work() {
     assert_eq!(
         initial_sync_status(&SyncOutcome {
             connected: false,
-            pending_updates: 1,
+            pending_downloads: 1,
             ..SyncOutcome::default()
         }),
         InitialSyncStatus::Offline

@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::{
-    identity::{self, DeviceIdentity},
+    identity::DeviceIdentity,
     manifest::causal::Resolution,
     storage::DataPaths,
     types::{RuntimeState, ShareId, SyncHealth},
@@ -67,7 +67,7 @@ pub async fn attempt_initial_sync(
     let Some(_share_lock) = paths.try_acquire_share_lock(share_id)? else {
         return Ok(InitialSyncStatus::Offline);
     };
-    let registry = load_registered_shares(&paths, identity.endpoint_id(), &[share_id], false)?;
+    let registry = load_registry(&paths, identity.endpoint_id(), &[share_id])?;
     let Some(share) = registry.get(share_id) else {
         return Ok(InitialSyncStatus::Offline);
     };
@@ -114,7 +114,6 @@ pub async fn attempt_initial_sync(
                 info!(
                     share_id = %share_id,
                     pending_downloads = outcome.pending_downloads,
-                    pending_updates = outcome.pending_updates,
                     "initial synchronization remains pending"
                 );
             }
@@ -156,54 +155,17 @@ pub fn load_registry(
     endpoint_id: EndpointId,
     share_ids: &[ShareId],
 ) -> Result<ShareRegistry> {
-    load_registered_shares(paths, endpoint_id, share_ids, true)
-}
-
-pub(super) fn load_registered_shares(
-    paths: &DataPaths,
-    endpoint_id: EndpointId,
-    share_ids: &[ShareId],
-    migrate_legacy: bool,
-) -> Result<ShareRegistry> {
     let mut shares = HashMap::new();
     let connections = Arc::new(ConnectionPool::default());
     for share_id in share_ids {
         let mut config = paths.load_config(*share_id)?;
-        let management = paths.load_management(*share_id)?;
-        if migrate_legacy && !config.causal && !config.managed && management.is_none() {
+        if !config.causal {
             causal::migrate(paths, &mut config, endpoint_id).map_err(|error| {
                 error.context(format!("unable to migrate legacy share {share_id}"))
             })?;
         }
-        if config.causal {
-            anyhow::ensure!(
-                management.is_none(),
-                "causal shares do not use fixed maintenance rosters"
-            );
-            paths.load_causal(*share_id)?;
-            paths.finish_causal_migration(*share_id)?;
-        }
-        let control_key = if let Some(control) = &management {
-            anyhow::ensure!(
-                config.initial_sync_complete && control.seed.contains(&endpoint_id.to_string()),
-                "local device is not configured for this P2P roster"
-            );
-            let identity = identity::load_existing(paths)?.ok_or_else(|| {
-                anyhow::anyhow!("P2P control state requires the original device identity")
-            })?;
-            anyhow::ensure!(
-                identity.endpoint_id() == endpoint_id,
-                "P2P signing identity does not match the transport"
-            );
-            Some(identity.secret_key())
-        } else {
-            if config.managed {
-                anyhow::bail!(
-                    "share {share_id} is missing its P2P control state; v1.5.0 owner-mode shares require migration"
-                );
-            }
-            None
-        };
+        paths.load_causal(*share_id)?;
+        paths.finish_causal_migration(*share_id)?;
         shares.insert(
             *share_id,
             Arc::new(ActiveShare {
@@ -219,13 +181,9 @@ pub(super) fn load_registered_shares(
                 causal_objects_dirty: Arc::new(AtomicBool::new(true)),
                 causal_object_checks: Arc::default(),
                 causal_scan_hashes: Arc::default(),
-                managed: management.is_some(),
-                control_key,
-                management_gate: Arc::new(Mutex::new(())),
                 runtime: Arc::new(std::sync::Mutex::new(ShareRuntime::default())),
                 manifest_generation: Arc::new(AtomicU64::new(0)),
                 network_generation: Arc::new(AtomicU64::new(0)),
-                manifest_cache: Arc::new(std::sync::Mutex::new(None)),
                 peer_schedule: Arc::new(Mutex::new(HashMap::new())),
                 connections: Arc::clone(&connections),
                 scan_dirty: Arc::new(AtomicBool::new(true)),
@@ -264,5 +222,5 @@ pub fn scan_causal_offline(
         .get(share_id)
         .ok_or_else(|| anyhow::anyhow!("unknown share"))?;
     let changed = causal::scan_locked(&share)?;
-    Ok((changed, share.manifest_snapshot()?.manifest.entries.len()))
+    Ok((changed, paths.load_manifest(share_id)?.entries.len()))
 }

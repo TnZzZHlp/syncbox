@@ -22,7 +22,7 @@ async fn an_old_peer_success_does_not_confirm_new_local_changes() {
         )
         .await;
     fs::write(root.join("changed.txt"), b"changed").unwrap();
-    scan_and_save(&share, &share.config().unwrap()).unwrap();
+    super::super::causal::scan_locked(&share).unwrap();
     refresh_peer_status(&share, false, 0).await.unwrap();
     assert_eq!(
         share
@@ -75,6 +75,11 @@ async fn a_slow_peer_does_not_block_the_same_shares_next_peer_exchange() {
     let registry = ShareRegistry {
         shares: Arc::new(HashMap::from([(share_id, share)])),
     };
+    registry
+        .get(share_id)
+        .unwrap()
+        .connections
+        .register_incoming_shares(Arc::downgrade(&registry.shares));
     let remote_registry = ShareRegistry {
         shares: Arc::new(HashMap::from([(share_id, remote)])),
     };

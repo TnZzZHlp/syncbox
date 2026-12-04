@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::BTreeSet, fmt, net::SocketAddr, str::FromStr};
+use std::{collections::BTreeSet, fmt, net::SocketAddr, str::FromStr};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -203,7 +203,7 @@ pub struct ShareConfig {
     pub initial_peers: Vec<String>,
     #[serde(default)]
     pub initial_sync_complete: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing)]
     pub managed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub causal: bool,
@@ -658,92 +658,6 @@ pub struct HlcTimestamp {
     pub wall_ms: u64,
     pub counter: u32,
     pub author: [u8; 32],
-}
-
-impl Ord for HlcTimestamp {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.wall_ms, self.counter, self.author).cmp(&(other.wall_ms, other.counter, other.author))
-    }
-}
-
-impl PartialOrd for HlcTimestamp {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClockState {
-    pub format_version: u16,
-    pub last_wall_ms: u64,
-    pub last_counter: u32,
-}
-
-impl ClockState {
-    pub const fn new() -> Self {
-        Self {
-            format_version: FORMAT_VERSION,
-            last_wall_ms: 0,
-            last_counter: 0,
-        }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        if self.format_version != FORMAT_VERSION {
-            bail!("unsupported clock format version {}", self.format_version);
-        }
-        Ok(())
-    }
-
-    pub fn tick(&mut self, now_ms: u64, author: [u8; 32]) -> Result<HlcTimestamp> {
-        self.validate()?;
-        if now_ms > self.last_wall_ms {
-            self.last_wall_ms = now_ms;
-            self.last_counter = 0;
-        } else {
-            self.last_counter = self
-                .last_counter
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("hybrid logical clock counter overflow"))?;
-        }
-        Ok(HlcTimestamp {
-            wall_ms: self.last_wall_ms,
-            counter: self.last_counter,
-            author,
-        })
-    }
-
-    pub fn observe(&mut self, remote: HlcTimestamp, now_ms: u64) -> Result<()> {
-        self.validate()?;
-        let max_wall = self.last_wall_ms.max(remote.wall_ms).max(now_ms);
-        let next_counter = if max_wall == self.last_wall_ms && max_wall == remote.wall_ms {
-            self.last_counter
-                .max(remote.counter)
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("hybrid logical clock counter overflow"))?
-        } else if max_wall == self.last_wall_ms {
-            self.last_counter
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("hybrid logical clock counter overflow"))?
-        } else if max_wall == remote.wall_ms {
-            remote
-                .counter
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("hybrid logical clock counter overflow"))?
-        } else {
-            0
-        };
-        self.last_wall_ms = max_wall;
-        self.last_counter = next_counter;
-        Ok(())
-    }
-}
-
-impl Default for ClockState {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[cfg(test)]

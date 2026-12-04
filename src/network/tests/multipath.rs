@@ -6,23 +6,14 @@ use super::*;
 use crate::{app::App, identity, network::causal::scan_locked};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_upload_and_download_use_multiple_paths() {
-    bidirectional_sync(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn causal_object_exchange_uses_multiple_paths() {
-    bidirectional_sync(true).await;
-}
-
-async fn bidirectional_sync(causal: bool) {
-    let peers = Peers::new(causal).await;
+    let peers = Peers::new().await;
     let [owner, joiner] = &peers.shares;
     let [owner_root, joiner_root] = peers
         .shares
         .each_ref()
         .map(|share| share.local_root().unwrap());
-    let mut down = vec![0x5a; 16 * 1024 * 1024];
+    let mut down = vec![0x5a; 8 * 1024 * 1024];
     let mut up = vec![0xa5; down.len()];
     for (index, dst) in down.chunks_mut(256 * 1024).enumerate() {
         dst[..8].copy_from_slice(&(index as u64).to_be_bytes());
@@ -34,15 +25,10 @@ async fn bidirectional_sync(causal: bool) {
     fs::write(owner_root.join("empty"), []).unwrap();
     fs::write(joiner_root.join("upload"), &up).unwrap();
     for share in [owner, joiner] {
-        if causal {
-            scan_locked(share).unwrap();
-        } else {
-            scan_and_save(share, &share.config().unwrap()).unwrap();
-        }
+        scan_locked(share).unwrap();
     }
     let down_hash = hex::encode(Sha256::digest(&down));
-    let partial_name = if causal { &down_hash } else { "download" };
-    let partial = partial_path(joiner, partial_name, &down_hash);
+    let partial = partial_path(joiner, &down_hash, &down_hash);
     fs::write(&partial, &down[..350_001]).unwrap();
 
     joiner.chunk_path_reports.lock().unwrap().clear();
@@ -59,8 +45,8 @@ async fn bidirectional_sync(causal: bool) {
     assert_eq!(fs::read(joiner_root.join("empty")).unwrap(), [] as [u8; 0]);
     assert!(!partial.exists());
     let batches = std::mem::take(&mut *joiner.chunk_path_reports.lock().unwrap());
-    assert_eq!(batches.len(), if causal { 1 } else { 2 }, "{batches:?}");
-    assert_eq!(batches.last().unwrap().iter().sum::<u64>(), 63);
+    assert_eq!(batches.len(), 1, "{batches:?}");
+    assert_eq!(batches.last().unwrap().iter().sum::<u64>(), 31);
     for batch in batches {
         let (main, direct) = batch.split_first().unwrap();
         assert!(*main > 0, "main path did not transfer chunks: {batch:?}");
@@ -74,15 +60,15 @@ async fn bidirectional_sync(causal: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupt_resume_is_not_installed_and_can_be_retried() {
-    let peers = Peers::new(false).await;
+    let peers = Peers::new().await;
     let [owner, joiner] = &peers.shares;
     let source = owner.local_root().unwrap().join("file");
     let target = joiner.local_root().unwrap().join("file");
     let payload = vec![0xf0; 4 * 256 * 1024];
     let hash = hex::encode(Sha256::digest(&payload));
     fs::write(&source, &payload).unwrap();
-    scan_and_save(owner, &owner.config().unwrap()).unwrap();
-    let partial = partial_path(joiner, "file", &hash);
+    scan_locked(owner).unwrap();
+    let partial = partial_path(joiner, &hash, &hash);
     fs::write(&partial, [0; 73]).unwrap();
 
     let Err(error) = peers.sync().await else {
@@ -90,7 +76,7 @@ async fn corrupt_resume_is_not_installed_and_can_be_retried() {
     };
     assert_eq!(
         error.to_string(),
-        "transfer partial hash does not match its manifest for file"
+        format!("transfer partial hash does not match its manifest for {hash}")
     );
     assert!(!target.exists());
     assert!(!partial.exists());
@@ -108,7 +94,7 @@ pub(super) struct Peers {
 }
 
 impl Peers {
-    pub(super) async fn new(causal: bool) -> Self {
+    pub(super) async fn new() -> Self {
         let temp = TempDir::new().unwrap();
         let owner_root = temp.path().join("owner");
         let joiner_root = temp.path().join("joiner");
@@ -116,27 +102,37 @@ impl Peers {
         fs::write(owner_root.join("baseline"), b"baseline").unwrap();
         let owner = App::with_paths(DataPaths::from_root(temp.path().join("owner-state")));
         let joiner = App::with_paths(DataPaths::from_root(temp.path().join("joiner-state")));
-        let registration = if causal {
-            owner.init(&owner_root, None)
-        } else {
-            owner.init_legacy(&owner_root, None)
-        }
-        .unwrap();
+        let registration = owner.init(&owner_root, None).unwrap();
         joiner
             .register_join(&registration.ticket, &joiner_root)
             .unwrap();
-        let peers = Self::start(temp, registration.share_id, causal).await;
+        let peers = Self::start(temp, registration.share_id).await;
         peers.sync().await.unwrap();
         peers
     }
 
-    pub(super) async fn restart_migrated(self) -> Self {
+    pub(super) async fn restart_migrated(self, creator_available: bool) -> Self {
         let share_id = self.shares[0].share_id;
+        let retired = SecretKey::generate().public().to_string();
         let temp = self.stop().await;
-        Self::start(temp, share_id, true).await
+        for (name, managed) in [("owner-state", true), ("joiner-state", false)] {
+            let paths = DataPaths::from_root(temp.path().join(name));
+            let path = paths.share_config(share_id);
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            config["causal"] = false.into();
+            config["managed"] = managed.into();
+            if !creator_available {
+                config["initial_peers"] = serde_json::json!([retired]);
+            }
+            fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+            fs::remove_file(paths.share_dir(share_id).join("causal.json")).unwrap();
+            fs::remove_dir_all(paths.share_dir(share_id).join("objects")).unwrap();
+        }
+        Self::start(temp, share_id).await
     }
 
-    async fn start(temp: TempDir, share_id: ShareId, migrate_legacy: bool) -> Self {
+    async fn start(temp: TempDir, share_id: ShareId) -> Self {
         let lookup = MemoryLookup::new();
         let mut nodes = Vec::new();
         for name in ["owner-state", "joiner-state"] {
@@ -165,12 +161,7 @@ impl Peers {
                 .unwrap();
             lookup.add_endpoint_info(EndpointAddr::new(ep.id()).with_ip_addr(addr));
             let lock = paths.acquire_share_lock(share_id).unwrap();
-            let registry = if migrate_legacy {
-                load_registry(&paths, ep.id(), &[share_id])
-            } else {
-                load_registered_shares(&paths, ep.id(), &[share_id], false)
-            }
-            .unwrap();
+            let registry = load_registry(&paths, ep.id(), &[share_id]).unwrap();
             let share = registry.get(share_id).unwrap();
             let handler = spawn_accept_loop(ep.clone(), registry);
             nodes.push((ep, share, handler, lock));

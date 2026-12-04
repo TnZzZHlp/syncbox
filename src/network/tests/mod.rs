@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs,
     path::Path,
     sync::{
@@ -13,9 +13,6 @@ use std::{
 use std::os::unix::fs::PermissionsExt as _;
 
 use anyhow::Context;
-#[cfg(unix)]
-use anyhow::anyhow;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{
     Endpoint, EndpointId, SecretKey, TransportAddr,
     address_lookup::{AddrFilter, EndpointData},
@@ -28,31 +25,16 @@ use tokio::{
 };
 
 #[cfg(unix)]
-use crate::{
-    manifest::{DirectoryEntry, Tombstone},
-    network::local::*,
-};
+use crate::network::local::set_permissions;
 
 use super::*;
 use crate::{
-    manifest::{MANIFEST_FORMAT_VERSION, Manifest, ManifestEntry, SymlinkEntry},
+    manifest::Manifest,
     network::{
-        auth::*,
-        batch::{MAX_TRANSFER_BATCH_BYTES, MAX_TRANSFER_FILES},
-        client::*,
-        incoming::*,
-        lifecycle::*,
-        registry::*,
-        scheduling::*,
-        state::*,
-        transfer::*,
-        transport::ConnectionPool,
-        wire::*,
+        auth::*, batch::MAX_TRANSFER_BATCH_BYTES, client::*, incoming::*, lifecycle::*,
+        registry::*, scheduling::*, state::*, transfer::*, transport::ConnectionPool, wire::*,
     },
-    types::{
-        ClockState, FORMAT_VERSION, HlcTimestamp, KnownPeers, PROTOCOL_VERSION, RuntimeStatus,
-        ShareConfig, ShareId, ShareSecret,
-    },
+    types::{FORMAT_VERSION, KnownPeers, RuntimeStatus, ShareConfig, ShareId, ShareSecret},
 };
 
 mod causal;
@@ -60,14 +42,11 @@ mod connection_cache;
 mod download_rates;
 mod lifecycle;
 mod local;
-#[cfg(unix)]
-mod maintenance;
 mod migration;
 mod multipath;
 mod peer_directory;
 mod peer_sessions;
 mod scheduling;
-mod state;
 mod transfer;
 mod transport;
 mod wire;
@@ -86,7 +65,7 @@ pub(super) fn config() -> (ShareConfig, EndpointId, EndpointId) {
             initial_peers: vec![server.to_string()],
             initial_sync_complete: true,
             managed: false,
-            causal: false,
+            causal: true,
         },
         client,
         server,
@@ -110,13 +89,12 @@ pub(super) fn active_share(
         initial_peers: Vec::new(),
         initial_sync_complete: true,
         managed: false,
-        causal: false,
+        causal: true,
     };
     paths
         .create_share_state(
             &config,
             &manifest,
-            &ClockState::new(),
             &KnownPeers::empty(),
             &RuntimeStatus::stopped(0),
         )
@@ -133,13 +111,9 @@ pub(super) fn active_share(
         causal_objects_dirty: Arc::new(AtomicBool::new(true)),
         causal_object_checks: Arc::default(),
         causal_scan_hashes: Arc::default(),
-        managed: false,
-        control_key: None,
-        management_gate: Arc::new(Mutex::new(())),
         runtime: Arc::new(std::sync::Mutex::new(ShareRuntime::default())),
         manifest_generation: Arc::new(AtomicU64::new(0)),
         network_generation: Arc::new(AtomicU64::new(0)),
-        manifest_cache: Arc::new(std::sync::Mutex::new(None)),
         peer_schedule: Arc::new(Mutex::new(HashMap::new())),
         connections: Arc::new(ConnectionPool::default()),
         scan_dirty: Arc::new(AtomicBool::new(true)),
@@ -147,36 +121,4 @@ pub(super) fn active_share(
         last_scan: Arc::new(Mutex::new(None)),
         local_endpoint_id: endpoint,
     })
-}
-
-fn timestamp(wall_ms: u64, endpoint: EndpointId) -> HlcTimestamp {
-    HlcTimestamp {
-        wall_ms,
-        counter: 0,
-        author: *endpoint.as_bytes(),
-    }
-}
-
-#[cfg(unix)]
-fn file_entry(bytes: &[u8], permissions: u16, version: HlcTimestamp) -> ManifestEntry {
-    ManifestEntry {
-        size: bytes.len() as u64,
-        modified_at_ns: 0,
-        sha256: hex::encode(Sha256::digest(bytes)),
-        permissions: Some(permissions),
-        version,
-    }
-}
-
-#[cfg(unix)]
-fn directory_entry(permissions: u16, version: HlcTimestamp) -> DirectoryEntry {
-    DirectoryEntry {
-        permissions: Some(permissions),
-        version,
-    }
-}
-
-#[cfg(unix)]
-fn mode(path: &Path) -> u16 {
-    (fs::metadata(path).unwrap().permissions().mode() & 0o7777) as u16
 }

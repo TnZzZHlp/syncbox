@@ -73,7 +73,7 @@ fn recover_verified(
             share.paths.save_causal(share.share_id, store)?;
         }
         install(share, &pending, &target, &actual)?;
-        share.save_manifest(target)?;
+        share.save_manifest(&target)?;
         store.installing = None;
         share.paths.save_causal(share.share_id, store)?;
     }
@@ -135,6 +135,24 @@ pub(super) fn scan(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<
     Ok(changes)
 }
 
+pub(super) fn bootstrap_migration(share: &Arc<ActiveShare>) -> Result<()> {
+    let mut store = share.paths.load_causal(share.share_id)?;
+    if !store.migration_pending {
+        return Ok(());
+    }
+    let root = share.local_root()?;
+    let actual = read_causal_tree(share, &root)?;
+    let observed = store.state.clone();
+    for path in actual.paths() {
+        let value = Value::at(&actual, path);
+        capture_object(share, &root, path, value.as_ref())?;
+        store.state.change(store.writer, path, None, value)?;
+    }
+    store.ready = true;
+    store.migration_pending = false;
+    commit(share, &mut store, actual, observed)
+}
+
 pub(super) fn check_writer(store: &CausalStore, remote: &State) -> Result<()> {
     ensure!(
         remote.counter(store.writer) <= store.state.counter(store.writer),
@@ -159,6 +177,7 @@ pub(super) fn merge(
     let before = store.state.project(share.local_endpoint_id).manifest;
     let observed = std::mem::replace(&mut store.state, merged);
     store.ready = true;
+    store.migration_pending = false;
     commit(share, store, before, observed)?;
     Ok(true)
 }
@@ -192,6 +211,7 @@ fn merge_without_obsolete_objects(
     store.state = merged;
     store.installing = Some(pending);
     store.ready = true;
+    store.migration_pending = false;
     share.paths.save_causal(share.share_id, store)?;
     recover_verified(share, store, Some(target))?;
     Ok(true)

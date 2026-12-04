@@ -5,8 +5,6 @@ use clap::{Parser, Subcommand};
 use syncbox::{app::App, network::InitialSyncStatus};
 use tracing_subscriber::EnvFilter;
 
-mod cli_maintenance;
-
 #[derive(Parser)]
 #[command(
     name = "syncbox",
@@ -25,11 +23,6 @@ enum Command {
         directory: PathBuf,
         #[arg(long)]
         name: Option<String>,
-        #[arg(
-            long,
-            help = "Initialize for fixed-roster maintenance using the legacy protocol"
-        )]
-        legacy: bool,
     },
     /// Register a local directory using a `ShareTicket`.
     Join {
@@ -80,12 +73,6 @@ enum Command {
     Id,
     /// Scan one registered shared directory and update its local manifest.
     Scan { share_id: String },
-    /// Manage membership and automatic tombstone reclamation.
-    Maintenance {
-        share_id: String,
-        #[command(subcommand)]
-        action: cli_maintenance::Action,
-    },
     /// Generate a standalone development `ShareTicket` without registering a share.
     GenerateWorkspace,
     /// Reprint a registered share's access credential.
@@ -124,16 +111,8 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     let app = App::discover()?;
     match cli.command {
-        Command::Init {
-            directory,
-            name,
-            legacy,
-        } => {
-            let result = if legacy {
-                app.init_legacy(&directory, name.as_deref())?
-            } else {
-                app.init(&directory, name.as_deref())?
-            };
+        Command::Init { directory, name } => {
+            let result = app.init(&directory, name.as_deref())?;
             println!("Shared directory registered");
             println!();
             println!("Name: {}", result.name);
@@ -223,11 +202,7 @@ fn run() -> Result<()> {
             println!("Manifest updated");
             println!("Share ID: {}", result.share_id);
             println!("Files: {}", result.files);
-            println!("Tombstones: {}", result.tombstones);
             println!("Changes detected: {}", result.changed);
-        }
-        Command::Maintenance { share_id, action } => {
-            println!("{}", app.maintenance(&share_id, action.into())?);
         }
         Command::GenerateWorkspace => {
             let result = app.generate_workspace_ticket()?;

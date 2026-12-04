@@ -56,12 +56,11 @@ impl PeerSchedule {
                 .filter(|outcome| outcome.connected)
                 .map(|outcome| PeerSyncOutcome {
                     pending_downloads: outcome.pending_downloads,
-                    pending_updates: outcome.pending_updates,
                 });
         let delay = match outcome {
             Some(outcome) if outcome.connected => {
                 self.failures = 0;
-                if outcome.pending_downloads > 0 || outcome.pending_updates > 0 {
+                if outcome.pending_downloads > 0 {
                     SYNC_INTERVAL
                 } else {
                     IDLE_PEER_INTERVAL
@@ -84,17 +83,13 @@ pub struct SyncOutcome {
     pub(crate) connected: bool,
     pub(crate) connected_peers: usize,
     pub(crate) pending_downloads: usize,
-    pub(crate) pending_updates: usize,
     pub(crate) unsupported_items: usize,
 }
 
 pub const fn initial_sync_status(outcome: &SyncOutcome) -> InitialSyncStatus {
     if !outcome.connected {
         InitialSyncStatus::Offline
-    } else if outcome.pending_downloads == 0
-        && outcome.pending_updates == 0
-        && outcome.unsupported_items == 0
-    {
+    } else if outcome.pending_downloads == 0 && outcome.unsupported_items == 0 {
         InitialSyncStatus::Complete
     } else {
         InitialSyncStatus::Pending
@@ -103,7 +98,6 @@ pub const fn initial_sync_status(outcome: &SyncOutcome) -> InitialSyncStatus {
 
 pub struct PeerSyncOutcome {
     pub(crate) pending_downloads: usize,
-    pub(crate) pending_updates: usize,
 }
 
 pub fn summarize_peer_outcomes(schedules: &HashMap<EndpointId, PeerSchedule>) -> SyncOutcome {
@@ -117,9 +111,6 @@ pub fn summarize_peer_outcomes(schedules: &HashMap<EndpointId, PeerSchedule>) ->
         summary.pending_downloads = summary
             .pending_downloads
             .saturating_add(outcome.pending_downloads);
-        summary.pending_updates = summary
-            .pending_updates
-            .saturating_add(outcome.pending_updates);
     }
     summary
 }

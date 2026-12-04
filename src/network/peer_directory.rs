@@ -22,14 +22,6 @@ pub(super) fn advertised_peers(share: &ActiveShare, remote: EndpointId) -> Resul
         .collect())
 }
 
-pub(super) async fn observe_authenticated_peer(
-    share: &ActiveShare,
-    connection: &Connection,
-) -> Result<()> {
-    let _operation = share.operation_lock.lock().await;
-    observe_authenticated_peer_locked(share, connection)
-}
-
 pub(super) fn observe_authenticated_peer_locked(
     share: &ActiveShare,
     connection: &Connection,

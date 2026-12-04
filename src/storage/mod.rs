@@ -20,13 +20,13 @@ use rand::RngExt as _;
 
 use crate::{
     manifest::Manifest,
-    types::{ClockState, KnownPeers, RuntimeStatus, ShareConfig, ShareId},
+    types::{KnownPeers, RuntimeStatus, ShareConfig, ShareId},
 };
 
 mod atomic;
 mod causal;
 mod locks;
-mod maintenance;
+mod migration;
 
 use atomic::{
     atomic_write, atomic_write_json, atomic_write_json_bounded, create_secure_dir, read_bounded,
@@ -45,24 +45,16 @@ const IDENTITY_KEY_BYTES: u64 = 32;
 #[derive(Clone, Debug)]
 pub struct DataPaths {
     root: PathBuf,
-    control_root: Option<PathBuf>,
 }
 
 impl DataPaths {
     pub fn discover() -> Result<Self> {
-        let control_root = std::env::var_os("SYNCBOX_CONTROL_DIR").map(PathBuf::from);
-        if control_root
-            .as_ref()
-            .is_some_and(|path| !path.is_absolute())
-        {
-            bail!("SYNCBOX_CONTROL_DIR must be an absolute path");
-        }
         if let Some(override_path) = std::env::var_os("SYNCBOX_DATA_DIR") {
             let root = PathBuf::from(override_path);
             if !root.is_absolute() {
                 bail!("SYNCBOX_DATA_DIR must be an absolute path");
             }
-            return Ok(Self { root, control_root });
+            return Ok(Self { root });
         }
 
         #[cfg(unix)]
@@ -74,27 +66,12 @@ impl DataPaths {
             })?
             .data_local_dir()
             .join("syncbox");
-        Ok(Self { root, control_root })
+        Ok(Self { root })
     }
 
     #[cfg(test)]
     pub const fn from_root(root: PathBuf) -> Self {
-        Self {
-            root,
-            control_root: None,
-        }
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn with_control_root(self, root: PathBuf) -> Self {
-        Self {
-            control_root: Some(root),
-            ..self
-        }
-    }
-
-    pub(crate) fn control_root(&self) -> Option<&Path> {
-        self.control_root.as_deref()
+        Self { root }
     }
 
     pub fn root(&self) -> &Path {
@@ -144,10 +121,6 @@ impl DataPaths {
 
     pub fn share_manifest(&self, share_id: ShareId) -> PathBuf {
         self.share_path(share_id, Some("manifest.json"))
-    }
-
-    pub fn share_clock(&self, share_id: ShareId) -> PathBuf {
-        self.share_path(share_id, Some("clock.json"))
     }
 
     pub fn share_known_peers(&self, share_id: ShareId) -> PathBuf {
@@ -201,14 +174,15 @@ impl DataPaths {
         &self,
         config: &ShareConfig,
         manifest: &Manifest,
-        clock: &ClockState,
         peers: &KnownPeers,
         runtime: &RuntimeStatus,
     ) -> Result<()> {
         let share_id = config.share_id;
         config.validate(share_id)?;
+        if !config.causal {
+            bail!("new shares must use causal synchronization");
+        }
         manifest.validate(share_id)?;
-        clock.validate()?;
         peers.validate()?;
         runtime.validate()?;
         self.ensure_layout()?;
@@ -233,14 +207,11 @@ impl DataPaths {
                 &staging.join("manifest.json"),
                 manifest,
                 false,
-                manifest_file_limit(config.causal),
+                causal::PROJECTION_MAX_BYTES,
             )?;
-            atomic_write_json(&staging.join("clock.json"), clock, true)?;
             atomic_write_json(&staging.join("known_peers.json"), peers, false)?;
             atomic_write_json(&staging.join("runtime-status.json"), runtime, false)?;
-            if config.causal {
-                causal::prepare(&staging, share_id, config.initial_sync_complete)?;
-            }
+            causal::prepare(&staging, share_id, config.initial_sync_complete)?;
             fs::rename(&staging, &target).with_context(|| {
                 format!(
                     "unable to publish registered share directory {}",
@@ -493,17 +464,6 @@ impl DataPaths {
             bail!("{} is not a regular file", path.display());
         }
         Ok(metadata.len())
-    }
-
-    pub fn load_clock(&self, share_id: ShareId) -> Result<ClockState> {
-        let clock: ClockState = read_json(&self.share_clock(share_id), SMALL_STATE_MAX_BYTES)?;
-        clock.validate()?;
-        Ok(clock)
-    }
-
-    pub fn save_clock(&self, share_id: ShareId, clock: &ClockState) -> Result<()> {
-        clock.validate()?;
-        atomic_write_json(&self.share_clock(share_id), clock, true)
     }
 
     pub fn load_known_peers(&self, share_id: ShareId) -> Result<KnownPeers> {

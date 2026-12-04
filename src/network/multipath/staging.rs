@@ -63,32 +63,30 @@ impl StagedWriter {
         })
     }
 
-    pub(super) fn write(&mut self, key: ChunkKey, data: &[u8]) -> Result<bool> {
+    pub(super) fn write(&mut self, key: ChunkKey, data: &[u8]) -> Result<()> {
         let file = &mut self.files[key.file_index];
         ensure!(
             data.len() == key.length as usize,
             "unexpected staged chunk length"
         );
-        let new = if key.offset < file.prefix
+        if key.offset < file.prefix
             || file
                 .ranges
                 .range(..=key.offset)
                 .next_back()
                 .is_some_and(|(_, &end)| end >= key.end())
         {
-            false
-        } else if key.offset == file.prefix {
+            return file.extend_prefix(&mut self.buffer);
+        }
+        if key.offset == file.prefix {
             let mut output = ensure_partial_file(&file.partial, file.prefix)?;
             output.seek(SeekFrom::Start(file.prefix))?;
             output.write_all(data)?;
             file.prefix = key.end();
-            true
         } else {
             file.write_ahead(key, data)?;
-            true
-        };
-        file.extend_prefix(&mut self.buffer)?;
-        Ok(new)
+        }
+        file.extend_prefix(&mut self.buffer)
     }
 
     pub(super) async fn verify_with_lock(

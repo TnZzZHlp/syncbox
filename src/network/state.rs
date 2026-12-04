@@ -11,10 +11,9 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use iroh::{EndpointId, endpoint::Connection};
 use tokio::sync::Mutex;
-use tracing::{debug, info};
 
 use crate::{
-    manifest::{Manifest, ScanHashes, current_time_ms, scan_manifest_cached_after_validation},
+    manifest::{Manifest, ScanHashes, current_time_ms},
     runtime::RuntimeStatusCache,
     storage::DataPaths,
     types::{RuntimeState, RuntimeStatus, ShareConfig, ShareId, SyncHealth},
@@ -23,7 +22,7 @@ use crate::{
 use super::{
     causal::ObjectChecks,
     download_rates::DownloadCounter,
-    local::{config_root, directory_root},
+    local::directory_root,
     peer_connections::PeerConnections,
     scheduling::{PeerSchedule, SyncOutcome},
     transport::ConnectionPool,
@@ -45,13 +44,9 @@ pub struct ActiveShare {
     pub(super) causal_objects_dirty: Arc<AtomicBool>,
     pub(super) causal_object_checks: Arc<ObjectChecks>,
     pub(super) causal_scan_hashes: Arc<std::sync::Mutex<ScanHashes>>,
-    pub(crate) managed: bool,
-    pub(crate) control_key: Option<iroh::SecretKey>,
-    pub(crate) management_gate: Arc<Mutex<()>>,
     pub(super) runtime: Arc<std::sync::Mutex<ShareRuntime>>,
     pub(crate) manifest_generation: Arc<AtomicU64>,
     pub(crate) network_generation: Arc<AtomicU64>,
-    pub(crate) manifest_cache: Arc<std::sync::Mutex<Option<Arc<ManifestSnapshot>>>>,
     pub(crate) peer_schedule: Arc<Mutex<HashMap<EndpointId, PeerSchedule>>>,
     pub(crate) connections: Arc<ConnectionPool>,
     pub(crate) scan_dirty: Arc<AtomicBool>,
@@ -64,21 +59,6 @@ pub struct ActiveShare {
 pub(super) struct ShareRuntime {
     status: RuntimeStatusCache,
     peers: PeerConnections,
-}
-
-pub struct ManifestSnapshot {
-    pub(crate) digest: [u8; 32],
-    pub(crate) manifest: Manifest,
-}
-
-impl ManifestSnapshot {
-    // DataPaths validates both loaded and saved manifests before they enter this cache.
-    pub(crate) fn from_validated(manifest: Manifest) -> Self {
-        Self {
-            digest: manifest.sync_digest_after_validation(),
-            manifest,
-        }
-    }
 }
 
 impl ActiveShare {
@@ -120,41 +100,12 @@ impl ActiveShare {
         drop(schedules);
     }
 
-    pub(crate) fn manifest_snapshot(&self) -> Result<Arc<ManifestSnapshot>> {
-        let mut cache = self
-            .manifest_cache
-            .lock()
-            .map_err(|_| anyhow!("manifest cache lock was poisoned"))?;
-        if let Some(snapshot) = cache.as_ref() {
-            return Ok(Arc::clone(snapshot));
-        }
-        let manifest = self.paths.load_manifest(self.share_id)?;
-        if !self.managed && manifest.management_epoch.is_some() {
-            bail!("checkpoint manifest requires its P2P control state");
-        }
-        let snapshot = Arc::new(ManifestSnapshot::from_validated(manifest));
-        *cache = Some(Arc::clone(&snapshot));
-        drop(cache);
-        Ok(snapshot)
-    }
-
-    pub(crate) fn save_manifest(&self, manifest: Manifest) -> Result<()> {
+    pub(crate) fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
         if manifest.share_id != self.share_id {
             bail!("manifest belongs to another share");
         }
-        let mut cache = self
-            .manifest_cache
-            .lock()
-            .map_err(|_| anyhow!("manifest cache lock was poisoned"))?;
-        if let Err(error) = self.paths.save_manifest(&manifest) {
-            *cache = None;
-            self.manifest_generation.fetch_add(1, Ordering::Relaxed);
-            return Err(error);
-        }
-        *cache = Some(Arc::new(ManifestSnapshot::from_validated(manifest)));
         self.manifest_generation.fetch_add(1, Ordering::Relaxed);
-        drop(cache);
-        Ok(())
+        self.paths.save_manifest(manifest)
     }
 
     pub(crate) fn local_root(&self) -> Result<PathBuf> {
@@ -183,66 +134,6 @@ impl ActiveShare {
         drop(guard);
         Ok(())
     }
-}
-
-#[cfg(windows)]
-pub fn unsupported_symlink_count(manifest: &Manifest) -> usize {
-    manifest.symlinks.len()
-}
-
-#[cfg(not(windows))]
-pub const fn unsupported_symlink_count(_manifest: &Manifest) -> usize {
-    0
-}
-
-pub fn scan_and_save(share: &Arc<ActiveShare>, config: &ShareConfig) -> Result<()> {
-    let result = scan_and_persist(share, config);
-    if let Err(error) = &result {
-        let message = format!("{error:#}");
-        update_runtime(share, |status, _| {
-            status.scan_error = Some(message.chars().take(4096).collect());
-        })?;
-    }
-    result
-}
-
-fn scan_and_persist(share: &Arc<ActiveShare>, config: &ShareConfig) -> Result<()> {
-    let root = config_root(config)?;
-    let snapshot = share.manifest_snapshot()?;
-    let clock = share.paths.load_clock(share.share_id)?;
-    let now_ms = current_time_ms();
-    let scanned = scan_manifest_cached_after_validation(
-        &root,
-        &snapshot.manifest,
-        clock,
-        &share.local_endpoint_id,
-        now_ms,
-    )?;
-    if scanned.changes > 0 {
-        info!(
-            share_id = %share.share_id,
-            files = scanned.files,
-            tombstones = scanned.tombstones,
-            changes = scanned.changes,
-            "local scan detected changes"
-        );
-    } else {
-        debug!(share_id = %share.share_id, "local scan found no changes");
-    }
-    if scanned.changes > 0 {
-        share.paths.save_clock(share.share_id, &scanned.clock)?;
-    }
-    if scanned.manifest_changed {
-        share.save_manifest(scanned.manifest.into_owned())?;
-    }
-    update_runtime(share, |status, _| {
-        status.last_scan_at_ms = Some(now_ms);
-        status.scan_error = None;
-        if scanned.changes > 0 {
-            status.pending_updates = scanned.changes;
-        }
-    })?;
-    Ok(())
 }
 
 pub fn update_runtime(
@@ -284,17 +175,6 @@ fn persist_runtime(
             }
             status.peer_connections = peers.snapshots(heartbeat);
             status.connected_peers = status.peer_connections.len();
-            if heartbeat
-                && share.managed
-                && status.connected_peers == 0
-                && matches!(
-                    status.state,
-                    RuntimeState::Running | RuntimeState::Synchronizing
-                )
-            {
-                status.state = RuntimeState::WaitingForPeers;
-                status.health = SyncHealth::Offline;
-            }
         },
     );
     drop(runtime);

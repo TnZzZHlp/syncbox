@@ -1,11 +1,9 @@
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
 
 use iroh::{EndpointId, SecretKey};
 use tempfile::TempDir;
 
-use crate::types::{ClockState, HlcTimestamp, ShareId};
+use crate::types::{HlcTimestamp, ShareId};
 
 use super::*;
 

@@ -40,22 +40,26 @@ Syncbox is a Rust command-line application for synchronizing multiple independen
 ## Upgrades
 
 Upgrade every device in a share together. Wire protocol version 10 includes concurrent multipath
-transfers and hybrid post-quantum encryption in both modes. Each control and chunk stream uses a
+transfers and hybrid post-quantum encryption. Each control and chunk stream uses a
 share-authenticated ephemeral ML-KEM-768 exchange and ChaCha20-Poly1305 records over the existing
 Iroh QUIC/TLS connection. Peers running version 9 or earlier, or an unreleased version 10 build
-without this encryption, cannot sync. Causal and legacy peers cannot exchange manifests.
+without this encryption, cannot sync. This release requires Causal control protocol version 3.
 
-After upgrading, `syncbox run` or `syncbox scan` automatically converts unmanaged legacy shares in
-place. The directory, Share ID, share secret, device identity, and known peers stay the same. Already
-registered devices don't need to rejoin or exchange new tickets. Identical local files are reused
-without retransmission. A joiner waits for a ready peer (start the original creator to begin) and
-keeps unsynchronized edits as conflicts when they differ from the creator's version. New local files
+After upgrading, `syncbox run` or `syncbox scan` automatically converts all registered legacy shares
+in place, including shares previously configured with a fixed roster. The directory, Share ID,
+share secret, device identity, and known peers stay the same. Already registered devices don't need
+to rejoin or exchange new tickets. Identical local files are reused
+without retransmission. Start the original creator when possible. If no ready peer is available,
+a previously synchronized replica can initialize the Causal state when it connects to another
+upgraded device. Differing local file versions are retained as conflicts, and new local files
 are synchronized normally. `syncbox status` and `syncbox ticket` don't trigger conversion.
 
-New and converted causal shares issue version 2 tickets with the same `syncbox1:` prefix. Configured
-fixed-roster shares stay in legacy mode and keep their maintenance votes and tombstone reclamation.
-Use `syncbox init --legacy` only for fixed-roster maintenance; configure the roster before running
-synchronization with the upgraded binary.
+Conversion removes obsolete per-share state. If the old external state directory is still set
+via `SYNCBOX_CONTROL_DIR` or `SYNCBOX_AUTHORITY_DIR`, conversion also attempts to remove that share's
+obsolete control file. Neither setting is required to upgrade.
+
+New and converted shares issue version 2 tickets with the same `syncbox1:` prefix. An existing
+version 1 ticket can still register a new Causal replica in an empty directory.
 
 ## Quick start
 
@@ -116,7 +120,7 @@ them, then restart it. An endpoint ID can be obtained with `syncbox id`.
 
 ## Causal synchronization
 
-New shares need no maintenance roster. Deletion removes versions the deleting device has already
+Deletion removes versions the deleting device has already
 seen, and the causal summary prevents those versions from returning. A genuine offline edit creates
 a different version and is retained. When multiple versions survive, a deterministic choice is
 shown in the shared directory. `syncbox conflicts SHARE_ID` lists the other versions and their local
@@ -132,48 +136,6 @@ rejoin into an empty directory and review local unsynchronized files before impo
 Forgetting a peer does not remove its writer history. Causal state is limited to 150,000 live
 versions, 64 MiB of encoded metadata, and 4,096 historical writers; exceeding a limit stops the
 operation rather than discarding causal evidence.
-
-## Legacy fixed-roster reclamation
-
-Every member synchronizes directly with the other members. There is no owner or designated
-coordinator. First finish ordinary synchronization on every device. Stop synchronization, give
-each device a private, absolute `SYNCBOX_CONTROL_DIR` outside the shared directories and
-`SYNCBOX_DATA_DIR`, and configure the **same complete roster** on every device:
-
-```text
-syncbox maintenance SHARE_ID configure --member ENDPOINT_A --member ENDPOINT_B --member ENDPOINT_C
-```
-
-The list includes the local device on each invocation. Check that every member prints the same
-roster fingerprint, then resume synchronization. `--solo` is for a genuinely single-device share.
-Keep each device's current control state independently of normal data backups; never roll it back
-or run two copies of a device identity. A restored old manifest is fenced by the checkpoint epoch.
-If the latest control state is lost, migrate a verified copy to a new share ID rather than copying
-old data into a live share.
-
-At 80% of either 150,000 manifest entries or 64 MiB of persisted manifest data, any member can
-start reclamation after recently seeing the other members report the same manifest digest. A
-member signs only after verifying that the deleted paths are absent and durable. Tombstones are
-removed only after every current member has signed for the same digest. An offline member blocks
-reclamation. A member that has already voted can exchange control messages but pauses data
-synchronization until the round is decided. Automatic reclamation requires Unix confirmation
-from each member; Windows members can sync but prevent reclamation.
-
-Retirement is a separate decision and never deletes tombstones. After no direct authenticated
-contact with the candidate for 30 days, each remaining member stops its local service and runs
-`syncbox maintenance SHARE_ID approve-retirement PEER`, then resumes synchronization to exchange
-signed ballots. Every remaining member must approve, and their votes must form a strict majority
-of the former roster. A two-device share cannot retire an offline peer. A participant that has not
-voted can run `syncbox maintenance SHARE_ID reject` to reject its current round. Decisions only
-advance when the available ballots prove a result; network partitions cannot independently
-commit different changes.
-
-Use `syncbox maintenance SHARE_ID status` to check capacity, the current epoch and pending
-ballots. Each roster supports up to 64 members and 1,024 decision rounds. Ordinary synchronization
-continues when the decision history is full, but further retirement and reclamation require a
-new share. A retired device's old state is rejected. This release supports retirement from the
-configured roster, not in-place admission to it; use a new share ID and empty join directories
-when forming a different or enlarged roster.
 
 ## State layout
 
@@ -205,14 +167,12 @@ CROSS_CONTAINER_ENGINE=podman cross build --release --target x86_64-pc-windows-g
 
 ## Current transfer limits
 
-The current protocol streams file contents in binary chunks of up to 1 MiB, each prefixed by a
-16-byte big-endian header: file index (u32, in the agreed transfer list), offset (u64), and payload
-length (u32). Receivers validate the header before allocating payload storage and verify each
-completed file against its SHA-256, including resumed files. Each exchange handles up to 1,024 files
-and 256 MiB of total file size per direction. A file larger than 256 MiB is transferred on its own
-and can still resume. Additional files are left pending. If the responding peer's manifest digest
-has not changed during the exchange, its final response reuses the manifest already sent in that
-exchange. JSON control frames are capped at 96 MiB.
+Each replica pulls missing content objects over authenticated chunk streams. Independent paths can
+transfer chunks in parallel. Each chunk is at most 256 KiB; the sender verifies the requested range
+against the active batch, and the receiver verifies each completed object against its SHA-256,
+including resumed bytes. A batch is limited to 1,024 objects, 256 MiB of total object size, and a
+64 KiB request frame. A larger object is transferred alone and can still resume. More objects are
+requested in subsequent batches. Causal state exchange frames are capped at 96 MiB.
 
 ## License
 

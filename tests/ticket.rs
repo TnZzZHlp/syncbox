@@ -1,12 +1,12 @@
 use iroh::SecretKey;
 
 use syncbox::ticket::{ShareTicket, TICKET_PREFIX};
-use syncbox::types::{ShareId, ShareSecret};
+use syncbox::types::{ShareId, ShareSecret, TICKET_PROTOCOL_VERSION};
 
 #[test]
 fn ticket_round_trip_is_canonical_and_deterministic() {
     let peer = SecretKey::from_bytes(&[7; 32]).public();
-    let ticket = ShareTicket::new(
+    let mut ticket = ShareTicket::new(
         ShareId([3; 32]),
         ShareSecret::from_bytes([4; 32]),
         vec![peer],
@@ -18,7 +18,12 @@ fn ticket_round_trip_is_canonical_and_deterministic() {
     assert_eq!(parsed.share_id, ticket.share_id);
     assert_eq!(parsed.share_secret, ticket.share_secret);
     assert_eq!(parsed.initial_peers[0], peer);
+    assert_eq!(parsed.protocol_version, 2);
     assert_eq!(parsed.encode().unwrap(), encoded);
+
+    ticket.protocol_version = TICKET_PROTOCOL_VERSION;
+    let legacy = ShareTicket::parse(&ticket.encode().unwrap()).unwrap();
+    assert_eq!(legacy.protocol_version, TICKET_PROTOCOL_VERSION);
 }
 
 #[test]

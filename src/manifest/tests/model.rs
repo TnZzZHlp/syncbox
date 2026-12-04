@@ -33,61 +33,6 @@ fn cached_hlc_authors_still_reject_invalid_keys() {
 }
 
 #[test]
-fn sync_digest_keeps_the_existing_timestamp_encoding() {
-    let share_id = ShareId([95; 32]);
-    let author = *SecretKey::from_bytes(&[96; 32]).public().as_bytes();
-    let mut manifest = Manifest::empty(share_id, 1);
-    for index in 0_u64..8 {
-        let version = HlcTimestamp {
-            wall_ms: 123_456_789 + index,
-            counter: u32::try_from(index).unwrap(),
-            author,
-        };
-        match index % 4 {
-            0 => {
-                manifest.entries.insert(
-                    format!("file-{index:05}"),
-                    ManifestEntry {
-                        size: index,
-                        modified_at_ns: 0,
-                        sha256: blake3::hash(&index.to_le_bytes()).to_hex().to_string(),
-                        permissions: if index % 8 < 4 { None } else { Some(0o640) },
-                        version,
-                    },
-                );
-            }
-            1 => {
-                manifest.directories.insert(
-                    format!("dir-{index:05}"),
-                    DirectoryEntry {
-                        permissions: if index % 8 < 4 { Some(0o750) } else { None },
-                        version,
-                    },
-                );
-            }
-            2 => {
-                manifest.symlinks.insert(
-                    format!("link-{index:05}"),
-                    SymlinkEntry {
-                        target: "file-00000".to_owned(),
-                        version,
-                    },
-                );
-            }
-            _ => {
-                manifest
-                    .tombstones
-                    .insert(format!("gone-{index:05}"), Tombstone { version });
-            }
-        }
-    }
-    assert_eq!(
-        hex::encode(manifest.sync_digest(share_id).unwrap()),
-        "c0436ce07c0a01a8f5cb58b18431745728e9aaf91b22a40f3bb9cbafce1d6622"
-    );
-}
-
-#[test]
 fn shared_ancestor_validation_still_rejects_new_blocking_prefixes() {
     let share_id = ShareId([99; 32]);
     let version = HlcTimestamp {
@@ -139,34 +84,4 @@ fn shared_ancestor_validation_still_rejects_new_blocking_prefixes() {
             assert!(manifest.validate(share_id).is_err());
         }
     }
-}
-
-#[test]
-fn sync_digest_ignores_local_scan_metadata() {
-    let temporary = TempDir::new().unwrap();
-    fs::write(temporary.path().join("config.txt"), "one").unwrap();
-    let share_id = ShareId([12; 32]);
-    let endpoint = SecretKey::from_bytes(&[13; 32]).public();
-    let scanned = scan_manifest(
-        temporary.path(),
-        &Manifest::empty(share_id, 1),
-        ClockState::new(),
-        &endpoint,
-        2,
-    )
-    .unwrap();
-    let expected = scanned.manifest.sync_digest(share_id).unwrap();
-    assert_eq!(scanned.manifest.sync_digest_after_validation(), expected);
-    let mut local_metadata = scanned.manifest;
-    local_metadata.scanned_at_ms += 1;
-    local_metadata
-        .entries
-        .get_mut("config.txt")
-        .unwrap()
-        .modified_at_ns += 1;
-
-    assert_eq!(local_metadata.sync_digest(share_id).unwrap(), expected);
-
-    local_metadata.entries.get_mut("config.txt").unwrap().sha256 = "0".repeat(64);
-    assert_ne!(local_metadata.sync_digest(share_id).unwrap(), expected);
 }

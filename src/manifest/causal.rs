@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::types::{HlcTimestamp, ShareId};
 
 use super::{
-    DirectoryEntry, MAX_MANIFEST_ENTRIES, Manifest, ManifestEntry, ManifestRecordRef, SymlinkEntry,
+    DirectoryEntry, MAX_MANIFEST_ENTRIES, Manifest, ManifestEntry, SymlinkEntry,
     model::{validate_permissions, validate_symlink_target},
 };
 
@@ -239,25 +239,22 @@ pub enum Value {
 }
 
 impl Value {
-    pub(crate) fn from_record(record: ManifestRecordRef<'_>) -> Option<Self> {
-        Some(match record {
-            ManifestRecordRef::File(file) => Self::File {
+    pub(crate) fn at(manifest: &Manifest, path: &str) -> Option<Self> {
+        if let Some(file) = manifest.entries.get(path) {
+            return Some(Self::File {
                 size: file.size,
                 sha256: file.sha256.clone(),
                 permissions: file.permissions,
-            },
-            ManifestRecordRef::Directory(directory) => Self::Directory {
+            });
+        }
+        if let Some(directory) = manifest.directories.get(path) {
+            return Some(Self::Directory {
                 permissions: directory.permissions,
-            },
-            ManifestRecordRef::Symlink(symlink) => Self::Symlink {
-                target: symlink.target.clone(),
-            },
-            ManifestRecordRef::Tombstone(_) => return None,
+            });
+        }
+        manifest.symlinks.get(path).map(|link| Self::Symlink {
+            target: link.target.clone(),
         })
-    }
-
-    pub(crate) fn at(manifest: &Manifest, path: &str) -> Option<Self> {
-        manifest.record(path).and_then(Self::from_record)
     }
 
     fn validate(&self) -> Result<()> {
