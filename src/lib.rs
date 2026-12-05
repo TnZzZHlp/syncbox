@@ -1,4 +1,5 @@
 pub mod app;
+mod chunk_hashes;
 mod frame;
 pub mod identity;
 pub mod manifest;

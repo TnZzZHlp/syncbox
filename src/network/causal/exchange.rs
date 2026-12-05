@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     net::SocketAddr,
     sync::{Arc, atomic::Ordering},
 };
@@ -13,18 +13,16 @@ use crate::{frame, manifest::causal::State};
 
 use crate::network::{
     io::{RecvStream, SendStream, send_while_cancellable, write_json},
-    multipath::{self, BatchId, DownloadCoordinator, Inventory, REQUEST_BYTES, Session},
+    multipath::{self, DownloadCoordinator, Inventory, Session},
     peer_directory::{
         advertised_peers, merge_peer_hints_locked, observe_authenticated_peer_locked,
     },
     scheduling::PeerSyncOutcome,
     state::{ActiveShare, update_runtime},
-    wire::{
-        MAX_CONTROL_FRAME_BYTES, TransferFile, validate_transfer_file_shapes, validate_wire_peers,
-    },
+    wire::{MAX_CONTROL_FRAME_BYTES, validate_wire_peers},
 };
 
-use super::{progress, replica};
+use super::{delta, progress, replica};
 
 const HELLO_BYTES: usize = 32 * 1024;
 
@@ -234,7 +232,7 @@ async fn plan_inventory(
     remote_digest: [u8; 32],
     remote_ready: bool,
     local_ready: bool,
-) -> Result<Inventory> {
+) -> Result<(Inventory, HashMap<String, delta::Base>)> {
     let operation = Arc::clone(&share.operation_lock).lock_owned().await;
     let share = Arc::clone(share);
     let remote = Arc::clone(remote);
@@ -256,12 +254,14 @@ async fn plan_inventory(
         if !local_ready {
             needed.extend(store.state.files()?);
         }
-        Ok(remote
+        let bases = delta::bases(&share, &store.state, &remote, &needed);
+        let inventory = remote
             .files()?
             .into_iter()
             .filter(|&(hash, _size)| needed.contains_key(hash))
             .map(|(hash, size)| (hash.to_owned(), size))
-            .collect())
+            .collect();
+        Ok((inventory, bases))
     })
     .await?
 }
@@ -274,7 +274,7 @@ async fn fetch_objects(
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> Result<()> {
-    let mut files = progress::send_while(
+    let (mut files, bases) = progress::send_while(
         send,
         progress::INTERVAL,
         plan_inventory(
@@ -286,6 +286,7 @@ async fn fetch_objects(
         ),
     )
     .await?;
+    let bases = Arc::new(bases);
     loop {
         let (remaining, request, batch_guard) = send_while_cancellable(
             send,
@@ -294,11 +295,28 @@ async fn fetch_objects(
         )
         .await?;
         files = remaining;
-        write_json(send, &request, REQUEST_BYTES).await?;
-        if request.is_empty() {
+        let request = delta::Request::new(request, &bases);
+        write_json(send, &request, delta::REQUEST_FRAME_BYTES).await?;
+        if request.files.is_empty() {
             return Ok(());
         }
-        let batch: BatchId = frame::read_json_with_progress(recv, HELLO_BYTES).await?;
+        let grant: delta::Grant =
+            frame::read_json_with_progress(recv, delta::GRANT_FRAME_BYTES).await?;
+        let batch = grant.id;
+        let indexes = grant.decode(&request)?;
+        let deltas = if indexes.is_empty() {
+            HashMap::new()
+        } else {
+            let share = Arc::clone(session.share);
+            let bases = Arc::clone(&bases);
+            progress::send_while(send, progress::INTERVAL, async {
+                Ok(tokio::task::spawn_blocking(move || {
+                    delta::plan(&share, &request, indexes, &bases)
+                })
+                .await?)
+            })
+            .await?
+        };
         send_while_cancellable(
             send,
             progress::INTERVAL,
@@ -306,6 +324,7 @@ async fn fetch_objects(
                 batch,
                 session.connection.clone(),
                 hello.direct_addrs.clone(),
+                deltas,
             ),
         )
         .await?;
@@ -324,13 +343,13 @@ async fn serve_objects(
     let mut sent = BTreeSet::new();
     let root = share.paths.object_root(share.share_id);
     loop {
-        let request: Vec<TransferFile> =
-            frame::read_json_with_progress(recv, REQUEST_BYTES).await?;
-        if request.is_empty() {
+        let request: delta::Request =
+            frame::read_json_with_progress(recv, delta::REQUEST_FRAME_BYTES).await?;
+        request.validate()?;
+        if request.files.is_empty() {
             return Ok(());
         }
-        validate_transfer_file_shapes(&request)?;
-        for file in &request {
+        for file in &request.files {
             ensure!(
                 file.path == file.sha256
                     && inventory.get(file.sha256.as_str()) == Some(&file.size)
@@ -338,8 +357,11 @@ async fn serve_objects(
                 "peer requested an unknown or duplicate content object"
             );
         }
-        let grant = share.chunk_grants.pull(peer, root.clone(), &request)?;
-        write_json(send, &grant.id, HELLO_BYTES).await?;
+        let grant = share
+            .chunk_grants
+            .pull(peer, root.clone(), &request.files)?;
+        let reply = super::super::run_blocking(|| delta::Grant::new(share, grant.id, &request));
+        write_json(send, &reply, delta::GRANT_FRAME_BYTES).await?;
         ensure!(
             frame::read_json_with_progress::<_, bool>(recv, HELLO_BYTES).await?,
             "peer did not complete its object batch"

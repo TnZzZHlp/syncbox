@@ -1,12 +1,12 @@
-use std::{collections::BTreeSet, io::Read as _, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::{Result, anyhow, ensure};
-use sha2::{Digest as _, Sha256};
 
 use crate::{
     manifest::{
         LocalRoot, Manifest,
         causal::{LocalPaths, Resolution, State, Value, with_wire_spellings},
+        current_time_ms, scan_live_manifest_using,
     },
     storage::{CausalStore, Installation},
     types::ShareId,
@@ -16,8 +16,10 @@ use crate::network::state::{ActiveShare, update_runtime};
 
 use super::{
     access::restore_parent_modes,
+    content::{capture_scanned, copy_verified_indexed},
     materialize::{
-        arm_type_removals, flush_before_rebase, install, snapshot, type_change_gap, values_match,
+        arm_type_removals, changed_paths, flush_before_rebase, install, snapshot, type_change_gap,
+        values_match,
     },
     read_causal_tree,
 };
@@ -45,18 +47,22 @@ pub(super) fn recover(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Resu
         restore_parent_modes(share, &share.local_root()?)?;
         require_objects(share, &store.state)?;
     }
-    recover_verified(share, store, None)
+    recover_verified(share, store, None, None)
 }
 
 fn recover_verified(
     share: &Arc<ActiveShare>,
     store: &mut CausalStore,
     projected: Option<Manifest>,
+    scanned: Option<Manifest>,
 ) -> Result<()> {
     if let Some(mut pending) = store.installing.clone() {
         let mut target =
             projected.unwrap_or_else(|| store.state.project(share.local_endpoint_id).manifest);
-        let actual = snapshot(share, &pending, &target)?;
+        let actual = match scanned {
+            Some(actual) => actual,
+            None => snapshot(share, &pending, &target)?,
+        };
         let reconciled = reconcile(share, store, &pending, &target, &actual)?;
         if reconciled {
             flush_before_rebase(share, &pending.before, &target)?;
@@ -73,9 +79,7 @@ fn recover_verified(
             share.paths.save_causal(share.share_id, store)?;
         }
         install(share, &pending, &target, &actual)?;
-        share.save_manifest(&target)?;
-        store.installing = None;
-        share.paths.save_causal(share.share_id, store)?;
+        complete_installation(share, store, &target)?;
     }
     let mut config = share.config()?;
     if store.ready && !config.initial_sync_complete {
@@ -93,14 +97,39 @@ pub(in crate::network) struct ScanOutcome {
 }
 
 pub(super) fn scan(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<ScanOutcome> {
+    scan_with_snapshot(share, store).map(|(outcome, _)| outcome)
+}
+
+fn scan_with_snapshot(
+    share: &Arc<ActiveShare>,
+    store: &mut CausalStore,
+) -> Result<(ScanOutcome, Option<Manifest>)> {
     recover(share, store)?;
     if !store.ready {
-        return Ok(ScanOutcome::default());
+        return Ok((ScanOutcome::default(), None));
     }
+    let started = std::time::Instant::now();
     let root = share.local_root()?;
     let projection = store.state.project(share.local_endpoint_id);
-    let actual = read_causal_tree(share, &root)?;
     let projected_paths = LocalPaths::new(&projection.manifest)?;
+    let actual = {
+        let mut hashes = super::scan_hashes(share)?;
+        let mut buffer = vec![0; crate::network::HASH_BUFFER_BYTES];
+        scan_live_manifest_using(
+            &root,
+            share.share_id,
+            &share.local_endpoint_id,
+            current_time_ms(),
+            &mut hashes,
+            |path, input, size| {
+                let previous = projected_paths
+                    .find(path)
+                    .and_then(|path| projection.manifest.entries.get(path))
+                    .map(|entry| entry.sha256.as_str());
+                capture_scanned(share, input, size, previous, &mut buffer)
+            },
+        )?
+    };
     let actual_paths = LocalPaths::new(&actual)?;
     let mut changes = 0;
     for (path, dot) in &projection.visible {
@@ -125,12 +154,21 @@ pub(super) fn scan(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<
         )?;
         changes += 1;
     }
-    if changes > 0 {
+    let snapshot = if changes > 0 {
+        ensure!(
+            share
+                .scan_deadline()
+                .is_none_or(|deadline| deadline <= started),
+            "file changes arrived during scan; waiting for a quiet directory"
+        );
         share
             .causal_objects_dirty
             .store(true, std::sync::atomic::Ordering::Release);
-        commit(share, store, actual, store.state.clone())?;
-    }
+        commit(share, store, actual, store.state.clone(), None)?;
+        None
+    } else {
+        Some(actual)
+    };
     update_runtime(share, |status, now| {
         status.last_scan_at_ms = Some(now);
         status.scan_error = None;
@@ -140,10 +178,13 @@ pub(super) fn scan(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<
     })?;
     #[cfg(any(unix, windows))]
     super::persist_scan_hashes(share)?;
-    Ok(ScanOutcome {
-        changes,
-        unchanged_files: (changes == 0).then_some(projection.manifest.entries.len()),
-    })
+    Ok((
+        ScanOutcome {
+            changes,
+            unchanged_files: (changes == 0).then_some(projection.manifest.entries.len()),
+        },
+        snapshot,
+    ))
 }
 
 pub(super) fn bootstrap_migration(share: &Arc<ActiveShare>) -> Result<()> {
@@ -161,7 +202,7 @@ pub(super) fn bootstrap_migration(share: &Arc<ActiveShare>) -> Result<()> {
     }
     store.ready = true;
     store.migration_pending = false;
-    commit(share, &mut store, actual, observed)?;
+    commit(share, &mut store, actual, observed, None)?;
     #[cfg(any(unix, windows))]
     super::persist_scan_hashes(share)?;
     Ok(())
@@ -183,7 +224,10 @@ pub(super) fn merge(
     if missing_objects(share, &store.state)? != 0 {
         return merge_without_obsolete_objects(share, store, remote);
     }
-    scan(share, store)?;
+    if store.ready && store.installing.is_none() && store.state.merge(remote)? == store.state {
+        return Ok(false);
+    }
+    let (_, snapshot) = scan_with_snapshot(share, store)?;
     let merged = store.state.merge(remote)?;
     if store.ready && merged == store.state {
         return Ok(false);
@@ -192,7 +236,7 @@ pub(super) fn merge(
     let observed = std::mem::replace(&mut store.state, merged);
     store.ready = true;
     store.migration_pending = false;
-    commit(share, store, before, observed)?;
+    commit(share, store, before, observed, snapshot)?;
     Ok(true)
 }
 
@@ -227,7 +271,7 @@ fn merge_without_obsolete_objects(
     store.ready = true;
     store.migration_pending = false;
     share.paths.save_causal(share.share_id, store)?;
-    recover_verified(share, store, Some(target))?;
+    recover_verified(share, store, Some(target), None)?;
     Ok(true)
 }
 
@@ -256,7 +300,7 @@ pub(in crate::network) fn resolve(
         };
     let observed = store.state.clone();
     store.state.resolve(store.writer, path, keep)?;
-    commit(share, &mut store, projection.manifest, observed)
+    commit(share, &mut store, projection.manifest, observed, None)
 }
 
 fn commit(
@@ -264,6 +308,7 @@ fn commit(
     store: &mut CausalStore,
     before: Manifest,
     observed: State,
+    scanned: Option<Manifest>,
 ) -> Result<()> {
     let target = store.state.project(share.local_endpoint_id).manifest;
     target.validate(share.share_id)?;
@@ -276,7 +321,31 @@ fn commit(
         type_removals: BTreeSet::new(),
     });
     share.paths.save_causal(share.share_id, store)?;
-    recover_verified(share, store, Some(target))
+    if changed_paths(
+        &store
+            .installing
+            .as_ref()
+            .expect("installation was recorded")
+            .before,
+        &target,
+    )?
+    .is_empty()
+    {
+        complete_installation(share, store, &target)?;
+        recover_verified(share, store, None, None)
+    } else {
+        recover_verified(share, store, Some(target), scanned)
+    }
+}
+
+fn complete_installation(
+    share: &ActiveShare,
+    store: &mut CausalStore,
+    target: &Manifest,
+) -> Result<()> {
+    share.save_manifest(target)?;
+    store.installing = None;
+    share.paths.save_causal(share.share_id, store)
 }
 
 fn reconcile(
@@ -366,46 +435,16 @@ fn capture_object(
         && !share.causal_object_checks.has(share, sha256, *size)?
     {
         let input = LocalRoot::open(root)?.open_file(path)?;
-        share
+        let index = share
             .causal_object_checks
             .write_verified(share, sha256, |output| {
-                copy_verified(input, output, *size, sha256)
+                copy_verified_indexed(input, output, *size, sha256)
             })?;
-    }
-    Ok(())
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("file changed while capturing content")]
-pub(in crate::network) struct ContentMismatch;
-
-pub(in crate::network) fn copy_verified(
-    input: impl std::io::Read,
-    output: &mut impl std::io::Write,
-    size: u64,
-    expected: &str,
-) -> Result<()> {
-    let mut hash = Sha256::new();
-    let mut remaining = size;
-    let mut input = input.take(size.saturating_add(1));
-    let buffer_len = size.clamp(1, crate::network::HASH_BUFFER_BYTES as u64);
-    let mut buffer = vec![0; usize::try_from(buffer_len)?];
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
+        if let Some(index) = index {
+            share
+                .paths
+                .save_object_index(share.share_id, sha256, &index);
         }
-        let count_bytes = count as u64;
-        ensure!(
-            count_bytes <= remaining,
-            "file grew while capturing content"
-        );
-        remaining -= count_bytes;
-        hash.update(&buffer[..count]);
-        output.write_all(&buffer[..count])?;
-    }
-    if remaining != 0 || hex::encode(hash.finalize()) != expected {
-        return Err(ContentMismatch.into());
     }
     Ok(())
 }

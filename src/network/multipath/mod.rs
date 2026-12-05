@@ -1,4 +1,5 @@
 mod coordinator;
+mod delta;
 mod objects;
 mod paths;
 mod protocol;
@@ -16,6 +17,7 @@ use iroh::{Endpoint, endpoint::Connection};
 use super::state::ActiveShare;
 
 pub(super) use coordinator::{DownloadCoordinator, FreshGrantRequired, Inventory, REQUEST_BYTES};
+pub(super) use delta::DeltaPlan;
 pub(super) use paths::{direct_addrs, validate_direct_addrs};
 pub(super) use protocol::{BatchId, Grants, serve_chunk_stream};
 

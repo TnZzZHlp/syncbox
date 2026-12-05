@@ -3,23 +3,24 @@ use super::*;
 #[test]
 fn scans_follow_events_with_a_bounded_full_scan_fallback() {
     let now = Instant::now();
-    assert!(scan_due(None, now, true, false));
+    assert!(scan_due(None, now, true, None));
     assert!(!scan_due(
         Some(now),
         now + Duration::from_secs(59),
         true,
-        false
+        None
     ));
-    assert!(scan_due(Some(now), now + FULL_SCAN_INTERVAL, true, false));
-    assert!(!scan_due(Some(now), now, true, true));
-    assert!(scan_due(Some(now), now + SYNC_INTERVAL, true, true));
+    assert!(scan_due(Some(now), now + FULL_SCAN_INTERVAL, true, None));
+    let deadline = now + Duration::from_millis(120);
+    assert!(!scan_due(Some(now), now, true, Some(deadline)));
+    assert!(scan_due(Some(now), deadline, true, Some(deadline)));
     assert!(!scan_due(
         Some(now),
         now + Duration::from_secs(4),
         false,
-        false
+        None
     ));
-    assert!(scan_due(Some(now), now + SYNC_INTERVAL, false, false));
+    assert!(scan_due(Some(now), now + SYNC_INTERVAL, false, None));
 }
 
 #[test]

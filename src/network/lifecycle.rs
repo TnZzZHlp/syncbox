@@ -19,7 +19,7 @@ use super::{
     peer_sessions::sync_known_peers,
     registry::ShareRegistry,
     run_blocking,
-    scheduling::scan_due,
+    scheduling::{SCAN_QUIET_PERIOD, SYNC_INTERVAL, scan_due},
     state::{ActiveShare, refresh_heartbeat},
     workers::{MAX_TOTAL_CONCURRENT_PEERS, run_share_workers},
 };
@@ -48,7 +48,7 @@ pub fn start_watchers(
         let Ok(root) = share.local_root() else {
             continue;
         };
-        let dirty = Arc::clone(&share.scan_dirty);
+        let deadline = Arc::clone(&share.scan_deadline);
         let active = Arc::clone(&share.watcher_active);
         let notify = Arc::clone(scan_notify);
         let share_id = share.share_id;
@@ -58,9 +58,9 @@ pub fn start_watchers(
             if unreliable && active.swap(false, Ordering::AcqRel) {
                 warn!(share_id = %share_id, "file watcher unreliable; using five-second scans");
             }
-            if event.as_ref().map_or(true, scan_event_is_relevant)
-                && !dirty.swap(true, Ordering::AcqRel)
-            {
+            if event.as_ref().map_or(true, scan_event_is_relevant) {
+                *deadline.lock().expect("scan deadline lock poisoned") =
+                    Some(Instant::now() + SCAN_QUIET_PERIOD);
                 notify.notify_one();
             }
         });
@@ -299,21 +299,30 @@ pub async fn run_sync_cycle(endpoint: &Endpoint, registry: &ShareRegistry) {
 }
 
 pub async fn scan_active_share(share: &Arc<ActiveShare>) -> Result<bool> {
-    let due = scan_due(
-        *share.last_scan.lock().await,
-        Instant::now(),
-        share.watcher_active.load(Ordering::Acquire),
-        share.scan_dirty.load(Ordering::Acquire),
-    );
-    if !due {
+    let last = *share.last_scan.lock().await;
+    let watching = share.watcher_active.load(Ordering::Acquire);
+    if !scan_due(last, Instant::now(), watching, share.scan_deadline()) {
         return Ok(false);
     }
-    share.scan_dirty.swap(false, Ordering::AcqRel);
     // Keep the operation lock held while blocking work runs; a detached blocking task
     // could outlive a cancelled synchronization cycle during shutdown.
     let _operation_lock = share.operation_lock.lock().await;
+    {
+        let mut deadline = share
+            .scan_deadline
+            .lock()
+            .expect("scan deadline lock poisoned");
+        if !scan_due(last, Instant::now(), watching, *deadline) {
+            return Ok(false);
+        }
+        *deadline = None;
+    }
     if let Err(error) = run_blocking(|| super::causal::scan_locked(share)) {
-        share.scan_dirty.store(true, Ordering::Release);
+        share
+            .scan_deadline
+            .lock()
+            .expect("scan deadline lock poisoned")
+            .get_or_insert_with(|| Instant::now() + SYNC_INTERVAL);
         return Err(error);
     }
     *share.last_scan.lock().await = Some(Instant::now());

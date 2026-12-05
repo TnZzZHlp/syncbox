@@ -659,6 +659,19 @@ impl State {
         Projection { manifest, visible }
     }
 
+    pub(crate) fn file_versions(&self) -> impl Iterator<Item = (&str, &str, u64)> {
+        self.entries.iter().flat_map(|(path, versions)| {
+            versions
+                .iter()
+                .filter_map(move |version| match &version.value {
+                    Value::File { sha256, size, .. } => {
+                        Some((path.as_str(), sha256.as_str(), *size))
+                    }
+                    _ => None,
+                })
+        })
+    }
+
     pub(crate) fn files(&self) -> Result<BTreeMap<&str, u64>> {
         let mut files = BTreeMap::new();
         for version in self.entries.values().flatten() {

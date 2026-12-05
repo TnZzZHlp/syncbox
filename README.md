@@ -40,11 +40,10 @@ Syncbox is a Rust command-line application for synchronizing multiple independen
 
 ## Upgrades
 
-Upgrade every device in a share together. Wire protocol version 10 includes concurrent multipath
-transfers and hybrid post-quantum encryption. Each control and chunk stream uses a
-share-authenticated ephemeral ML-KEM-768 exchange and ChaCha20-Poly1305 records over the existing
-Iroh QUIC/TLS connection. Peers running version 9 or earlier, or an unreleased version 10 build
-without this encryption, cannot sync. This release requires Causal control protocol version 3.
+Upgrade every device in a share together. Wire protocol version 11 and Causal control protocol
+version 4 add chunk indexes for incremental transfers. Older peers cannot sync with this release.
+Each control and chunk stream uses a share-authenticated ephemeral ML-KEM-768 exchange and
+ChaCha20-Poly1305 records over the existing Iroh QUIC/TLS connection.
 
 After upgrading, `syncbox run` or `syncbox scan` automatically converts all registered legacy shares
 in place, including shares previously configured with a fixed roster. The directory, Share ID,

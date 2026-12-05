@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    causal::{ContentMismatch, copy_verified},
+    causal::{ContentMismatch, copy_verified_indexed},
     state::ActiveShare,
     wire::TransferFile,
 };
@@ -114,7 +114,7 @@ pub(super) fn copy_partial(
     path: &Path,
     file: &TransferFile,
     output: &mut impl Write,
-) -> Result<()> {
+) -> Result<Option<Vec<u8>>> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("unable to inspect transfer partial {}", path.display()))?;
     if !metadata.is_file() || metadata.len() != file.size {
@@ -130,8 +130,8 @@ pub(super) fn check_partial(
     file: &TransferFile,
     source: impl std::io::Read,
     output: &mut impl Write,
-) -> Result<()> {
-    let result = copy_verified(source, output, file.size, &file.sha256);
+) -> Result<Option<Vec<u8>>> {
+    let result = copy_verified_indexed(source, output, file.size, &file.sha256);
     if result
         .as_ref()
         .is_err_and(anyhow::Error::is::<ContentMismatch>)

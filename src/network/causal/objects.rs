@@ -92,7 +92,7 @@ impl ObjectChecks {
         Ok(valid)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(in crate::network) fn record_promotion(
         &self,
         share: &ActiveShare,
@@ -108,25 +108,30 @@ impl ObjectChecks {
     }
 
     #[cfg_attr(not(unix), allow(clippy::unused_self))]
-    pub(in crate::network) fn write_verified(
+    pub(in crate::network) fn write_verified<T>(
         &self,
         share: &ActiveShare,
         hash: &str,
-        write: impl FnOnce(&mut File) -> Result<()>,
-    ) -> Result<()> {
+        write: impl FnOnce(&mut File) -> Result<T>,
+    ) -> Result<T> {
         #[cfg(unix)]
         {
-            let (file, before) = share.paths.write_object(share.share_id, hash, |output| {
-                write(output)?;
-                Ok((output.try_clone()?, FileStamp::new(&output.metadata()?)))
-            })?;
+            let (result, file, before) =
+                share.paths.write_object(share.share_id, hash, |output| {
+                    let result = write(output)?;
+                    Ok((
+                        result,
+                        output.try_clone()?,
+                        FileStamp::new(&output.metadata()?),
+                    ))
+                })?;
             let after = FileStamp::new(&file.metadata()?);
             if let Some((before, after)) = before.zip(after)
                 && before.matches_after_rename(&after)
             {
                 self.record(hash, true, Some(after))?;
             }
-            Ok(())
+            Ok(result)
         }
         #[cfg(not(unix))]
         share.paths.write_object(share.share_id, hash, write)

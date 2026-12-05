@@ -22,7 +22,7 @@ mod scan_cache;
 
 pub(crate) use local_file::LocalRoot;
 pub(crate) use path::relative_manifest_path;
-pub(crate) use scan::scan_live_manifest;
+pub(crate) use scan::{hash_file, scan_live_manifest, scan_live_manifest_using};
 pub(crate) use scan_cache::ScanHashes;
 
 #[cfg(test)]

@@ -1,8 +1,10 @@
 use std::time::{Duration, Instant};
 
+use crate::chunk_hashes::CHUNK_BYTES as MULTIPATH_CHUNK_BYTES;
+
 use super::{
     super::wire::TransferFile,
-    scheduler::{Assignment, ChunkKey, ChunkScheduler, MULTIPATH_CHUNK_BYTES},
+    scheduler::{Assignment, ChunkKey, ChunkScheduler},
     staging::StagedFile,
 };
 
@@ -23,7 +25,7 @@ fn scheduler(files: &[TransferFile], paths: usize) -> ChunkScheduler {
         scheduler.add_path(path, path);
     }
     for (object, file) in files.iter().enumerate() {
-        scheduler.start_object(object, file.clone());
+        scheduler.start_object(object, file.clone(), None);
         scheduler.set_sources(object, (0..paths).collect(), paths);
     }
     scheduler
@@ -312,7 +314,7 @@ fn detached_path_leaves_the_same_range_available_to_other_sources() {
 fn mixed_hash_failure_restarts_from_zero_and_only_excludes_a_proven_bad_peer() {
     use iroh::SecretKey;
 
-    use super::objects::{DownloadMode, ObjectState, ObjectTask};
+    use super::objects::{DownloadMode, ObjectState, ObjectTask, Reuse};
 
     let first = SecretKey::from_bytes(&[1; 32]).public();
     let second = SecretKey::from_bytes(&[2; 32]).public();
@@ -324,6 +326,7 @@ fn mixed_hash_failure_restarts_from_zero_and_only_excludes_a_proven_bad_peer() {
         batches: [0, 1].into(),
         contributors: [first, second].into(),
         mode: DownloadMode::MultiSource,
+        reuse: Reuse::Eligible,
         state: ObjectState::Verifying,
     };
 

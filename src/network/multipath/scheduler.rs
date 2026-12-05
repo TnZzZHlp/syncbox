@@ -3,13 +3,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::chunk_hashes::CHUNK_BYTES as MULTIPATH_CHUNK_BYTES;
+
 use super::super::wire::TransferFile;
 
 pub(super) type PathId = usize;
 pub(super) type ObjectId = usize;
 pub(super) type SourceId = usize;
 
-pub(super) const MULTIPATH_CHUNK_BYTES: u32 = 256 * 1024;
 const MAX_PREEMPT_ATTEMPTS: usize = 2;
 const MIN_WINDOW: u32 = 4;
 const MAX_WINDOW: u32 = 8;
@@ -141,6 +142,7 @@ impl PathStats {
 struct ObjectWork {
     file: TransferFile,
     next_offset: u64,
+    missing: Option<std::vec::IntoIter<u64>>,
     sources: HashSet<SourceId>,
     peer_count: usize,
 }
@@ -172,11 +174,21 @@ impl ChunkScheduler {
         self.paths.get_mut(&path).expect("path exists").1.penalize();
     }
 
-    pub(super) fn start_object(&mut self, object: ObjectId, file: TransferFile) {
+    pub(super) fn start_object(
+        &mut self,
+        object: ObjectId,
+        file: TransferFile,
+        missing: Option<Vec<u64>>,
+    ) {
+        let mut missing = missing.map(Vec::into_iter);
+        let next_offset = missing
+            .as_mut()
+            .map_or(file.offset, |offsets| offsets.next().unwrap_or(file.size));
         self.objects.insert(
             object,
             ObjectWork {
-                next_offset: file.offset,
+                next_offset,
+                missing,
                 file,
                 sources: HashSet::new(),
                 peer_count: 0,
@@ -267,7 +279,10 @@ impl ChunkScheduler {
             .filter(|(_, work)| work.next_offset < work.file.size && work.sources.contains(&source))
             .min_by_key(|(_, work)| (work.peer_count, work.next_offset == work.file.offset))?;
         let key = ChunkKey::at(object, &work.file, work.next_offset).expect("valid object offset");
-        work.next_offset = key.end();
+        work.next_offset = work.missing.as_mut().map_or_else(
+            || key.end(),
+            |offsets| offsets.next().unwrap_or(work.file.size),
+        );
         Some(key)
     }
 

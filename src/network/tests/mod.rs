@@ -120,7 +120,7 @@ pub(super) fn active_share(
         network_generation: Arc::new(AtomicU64::new(0)),
         peer_schedule: Arc::new(Mutex::new(HashMap::new())),
         connections: Arc::new(ConnectionPool::default()),
-        scan_dirty: Arc::new(AtomicBool::new(true)),
+        scan_deadline: Arc::default(),
         watcher_active: Arc::new(AtomicBool::new(false)),
         last_scan: Arc::new(Mutex::new(None)),
         local_endpoint_id: endpoint,

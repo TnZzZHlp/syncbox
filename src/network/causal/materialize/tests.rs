@@ -56,6 +56,6 @@ fn corrupt_payload_leaves_the_entire_prepared_batch_unpublished() {
 
     let error = install_files(&share, &root, id, files).unwrap_err();
 
-    assert!(error.is::<super::super::replica::ContentMismatch>());
+    assert!(error.is::<super::super::ContentMismatch>());
     assert!(fs::read_dir(&root).unwrap().next().is_none());
 }

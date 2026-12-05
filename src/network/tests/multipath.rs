@@ -101,6 +101,50 @@ async fn corrupt_resume_is_not_installed_and_can_be_retried() {
 
 const CHUNK: usize = 256 * 1024;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modified_object_requests_only_changed_chunks() {
+    check_delta(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_delta_base_retries_the_full_object() {
+    check_delta(true).await;
+}
+
+async fn check_delta(corrupt_base: bool) {
+    let peers = Peers::new().await;
+    let [owner, joiner] = &peers.shares;
+    let source = owner.local_root().unwrap().join("delta");
+    let target = joiner.local_root().unwrap().join("delta");
+    let mut data = vec![0x5a; 16 * CHUNK];
+    let base = hex::encode(Sha256::digest(&data));
+    fs::write(&source, &data).unwrap();
+    scan_locked(owner).unwrap();
+    peers.sync().await.unwrap();
+    joiner.downloads.drain_tasks().await;
+    joiner.chunk_path_reports.lock().unwrap().clear();
+    if corrupt_base {
+        let path = joiner.paths.object_path(joiner.share_id, &base).unwrap();
+        data[0] ^= 1;
+        fs::write(path, &data).unwrap();
+        data[0] ^= 1;
+    }
+    data[8 * CHUNK..9 * CHUNK].fill(0x21);
+    fs::write(&source, &data).unwrap();
+    scan_locked(owner).unwrap();
+    peers.sync().await.unwrap();
+    assert_eq!(fs::read(&target).unwrap(), data);
+    let chunks = joiner
+        .chunk_path_reports
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .sum::<u64>();
+    assert_eq!(chunks, if corrupt_base { 17 } else { 1 });
+    peers.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fast_peer_finishes_the_slow_peers_batch() {
     let peers = Peers::<3>::create().await;

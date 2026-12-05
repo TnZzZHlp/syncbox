@@ -22,7 +22,7 @@ use crate::{
     types::ShareId,
 };
 
-use super::{access::with_parent_access, read_causal_tree, replica::copy_verified};
+use super::{access::with_parent_access, content::copy_verified, read_causal_tree};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -101,7 +101,7 @@ pub(super) fn install(
     removals.sort_unstable_by_key(|(path, _)| std::cmp::Reverse(manifest_path_depth(path)));
     for (path, existing) in removals {
         with_parent_access(share, &root, path, || {
-            guard_current(&root, path, existing.as_ref())?;
+            guard_current(share, &root, path, existing.as_ref())?;
             remove_stage(&safe_local_path(&root, path)?)
         })?;
     }
@@ -121,7 +121,7 @@ pub(super) fn install(
         }
         if let Some(permissions) = permissions {
             with_parent_access(share, &root, path, || {
-                guard_current(&root, path, existing.as_ref())?;
+                guard_current(share, &root, path, existing.as_ref())?;
                 let path = safe_local_path(&root, path)?;
                 change_directory_mode(&path, permissions)
             })?;
@@ -214,7 +214,10 @@ fn flush_parents(root: &Path, parents: BTreeSet<&str>) -> Result<()> {
 
 type PathChange<'a> = (&'a str, Option<Value>, Option<Value>);
 
-fn changed_paths<'a>(before: &'a Manifest, target: &'a Manifest) -> Result<Vec<PathChange<'a>>> {
+pub(super) fn changed_paths<'a>(
+    before: &'a Manifest,
+    target: &'a Manifest,
+) -> Result<Vec<PathChange<'a>>> {
     let before = LocalPaths::new(before)?;
     let target = LocalPaths::new(target)?;
     Ok(target
@@ -290,7 +293,12 @@ pub(super) fn values_match(left: Option<&Value>, right: Option<&Value>) -> bool 
     }
 }
 
-fn guard_current(root: &Path, path: &str, expected: Option<&Value>) -> Result<()> {
+fn guard_current(
+    share: &ActiveShare,
+    root: &Path,
+    path: &str,
+    expected: Option<&Value>,
+) -> Result<()> {
     guard_leaf_name(root, path)?;
     let target = safe_local_path(root, path)?;
     let metadata = match fs::symlink_metadata(&target) {
@@ -308,8 +316,9 @@ fn guard_current(root: &Path, path: &str, expected: Option<&Value>) -> Result<()
             }),
             Some(metadata),
         ) if metadata.is_file() => {
+            let cached = cached_current_file(share, path, &metadata, sha256)?;
             disk_mode_matches(&metadata, *permissions)
-                && verified_current_file(&target, &metadata, *size, sha256)?
+                && verified_current_file(&target, &metadata, *size, sha256, cached)?
         }
         (Some(Value::Directory { permissions }), Some(metadata)) if metadata.is_dir() => {
             disk_mode_matches(&metadata, *permissions)
@@ -325,15 +334,38 @@ fn guard_current(root: &Path, path: &str, expected: Option<&Value>) -> Result<()
     Ok(())
 }
 
+#[cfg(unix)]
+fn cached_current_file(
+    share: &ActiveShare,
+    path: &str,
+    metadata: &fs::Metadata,
+    hash: &str,
+) -> Result<bool> {
+    Ok(super::scan_hashes(share)?.matches_file(path, metadata, hash))
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+const fn cached_current_file(
+    _share: &ActiveShare,
+    _path: &str,
+    _metadata: &fs::Metadata,
+    _hash: &str,
+) -> Result<bool> {
+    Ok(false)
+}
+
 fn verified_current_file(
     path: &Path,
     expected: &fs::Metadata,
     size: u64,
     hash: &str,
+    cached: bool,
 ) -> Result<bool> {
     let file = File::open(path)?;
     if !same_file_snapshot(expected, &file.metadata()?)
-        || copy_verified(&file, &mut io::sink(), size, hash).is_err()
+        || expected.len() != size
+        || !cached && copy_verified(&file, &mut io::sink(), size, hash).is_err()
     {
         return Ok(false);
     }
@@ -569,7 +601,7 @@ impl<'a> Staging<'a> {
         fallback: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
         let result = with_parent_access(self.share, self.root, self.path, || {
-            guard_current(self.root, self.path, expected)?;
+            guard_current(self.share, self.root, self.path, expected)?;
             replace_materialized(&self.private, &self.target)
         });
         if let Err(ref error) = result
@@ -596,7 +628,7 @@ impl<'a> Staging<'a> {
         with_parent_access(self.share, self.root, self.path, || {
             let result = (|| {
                 prepare(&fallback)?;
-                guard_current(self.root, self.path, expected)?;
+                guard_current(self.share, self.root, self.path, expected)?;
                 replace_materialized(&fallback, &self.target)
             })();
             if result.is_err() {

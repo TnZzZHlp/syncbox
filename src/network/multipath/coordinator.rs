@@ -1,6 +1,7 @@
 mod actor;
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -15,7 +16,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::network::wire::TransferFile;
 
 pub(in crate::network) use super::objects::{Inventory, REQUEST_BYTES};
-use super::{BatchId, Session, objects::Recovery, scheduler::SourceId};
+use super::{BatchId, DeltaPlan, Session, objects::Recovery, scheduler::SourceId};
 
 const MAX_SHARE_DIRECT_PATHS: u32 = 12;
 
@@ -108,6 +109,7 @@ impl BatchGuard {
         batch: BatchId,
         connection: Connection,
         addresses: Vec<SocketAddr>,
+        deltas: HashMap<String, DeltaPlan>,
     ) -> Result<()> {
         let (done, completed) = oneshot::channel();
         self.commands
@@ -116,6 +118,7 @@ impl BatchGuard {
                 batch,
                 connection,
                 addresses,
+                deltas,
                 done,
             })
             .ok()
@@ -153,6 +156,7 @@ enum Command {
         batch: BatchId,
         connection: Connection,
         addresses: Vec<SocketAddr>,
+        deltas: HashMap<String, DeltaPlan>,
         done: oneshot::Sender<Result<()>>,
     },
     Detach(SourceId),

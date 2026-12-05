@@ -6,13 +6,15 @@ use std::{
 use anyhow::{Result, anyhow};
 
 use crate::{
-    manifest::{Manifest, current_time_ms, scan_live_manifest},
+    manifest::{Manifest, ScanHashes, current_time_ms, scan_live_manifest},
     storage::CausalStore,
 };
 
 use super::state::{ActiveShare, update_runtime};
 
 mod access;
+mod content;
+mod delta;
 mod exchange;
 mod materialize;
 mod migrate;
@@ -20,18 +22,23 @@ mod objects;
 mod progress;
 mod replica;
 
+pub(super) use content::{ContentMismatch, copy_verified_indexed};
 pub(super) use exchange::{Role, synchronize};
 pub(super) use migrate::migrate;
 pub(super) use objects::{ObjectChecks, run_audits};
-pub(super) use replica::{ContentMismatch, copy_verified, resolve};
+pub(super) use replica::resolve;
 
-pub(super) const VERSION: u16 = 3;
+pub(super) const VERSION: u16 = 4;
 
-fn read_causal_tree(share: &ActiveShare, root: &Path) -> Result<Manifest> {
-    let mut hashes = share
+fn scan_hashes(share: &ActiveShare) -> Result<std::sync::MutexGuard<'_, ScanHashes>> {
+    share
         .causal_scan_hashes
         .lock()
-        .map_err(|_| anyhow!("causal scan cache lock was poisoned"))?;
+        .map_err(|_| anyhow!("causal scan cache lock was poisoned"))
+}
+
+fn read_causal_tree(share: &ActiveShare, root: &Path) -> Result<Manifest> {
+    let mut hashes = scan_hashes(share)?;
     scan_live_manifest(
         root,
         share.share_id,
@@ -43,10 +50,7 @@ fn read_causal_tree(share: &ActiveShare, root: &Path) -> Result<Manifest> {
 
 #[cfg(any(unix, windows))]
 fn persist_scan_hashes(share: &ActiveShare) -> Result<()> {
-    let mut hashes = share
-        .causal_scan_hashes
-        .lock()
-        .map_err(|_| anyhow!("causal scan cache lock was poisoned"))?;
+    let mut hashes = scan_hashes(share)?;
     share.paths.save_scan_hashes(share.share_id, &mut hashes);
     Ok(())
 }

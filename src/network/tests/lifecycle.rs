@@ -37,10 +37,9 @@ async fn file_changes_wake_a_watched_share() {
         assert!(!share.watcher_active.load(Ordering::Acquire));
         return; // Systems without available inotify watches use the five-second fallback.
     }
-    share.scan_dirty.store(false, Ordering::Release);
     fs::write(root.join("changed.txt"), b"new content").unwrap();
     timeout(Duration::from_secs(3), async {
-        while !share.scan_dirty.load(Ordering::Acquire) {
+        while share.scan_deadline().is_none() {
             notify.notified().await;
         }
     })

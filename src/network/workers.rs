@@ -89,12 +89,18 @@ async fn run_share_worker(
     let mut interval = tokio::time::interval(SYNC_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let result = loop {
+        let deadline = share.scan_deadline();
         let completion = tokio::select! {
             biased;
             () = endpoint.closed() => break Ok(()),
             completion = sessions.next(), if !sessions.is_empty() => completion,
             _ = interval.tick() => None,
             () = wakeup.notified() => None,
+            () = async {
+                if let Some(deadline) = deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                }
+            }, if deadline.is_some() => None,
         };
         if let Some(completion) = completion
             && let Err(error) = sessions.finish(completion, &share).await

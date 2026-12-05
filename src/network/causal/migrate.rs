@@ -11,7 +11,7 @@ use crate::{
     types::{ShareConfig, endpoint_id_string},
 };
 
-use super::replica::copy_verified;
+use super::content::copy_verified_indexed;
 
 pub(in crate::network) fn migrate(
     paths: &DataPaths,
@@ -32,13 +32,16 @@ pub(in crate::network) fn migrate(
     for (path, entry) in &live.entries {
         let hash = &entry.sha256;
         if !paths.has_object(share_id, hash, entry.size)? {
-            paths
+            let index = paths
                 .write_object(share_id, hash, |output| {
-                    copy_verified(source.open_file(path)?, output, entry.size, hash)
+                    copy_verified_indexed(source.open_file(path)?, output, entry.size, hash)
                 })
                 .with_context(|| {
                     format!("unable to import local file {path} for causal migration")
                 })?;
+            if let Some(index) = index {
+                paths.save_object_index(share_id, hash, &index);
+            }
             imported += 1;
         }
     }

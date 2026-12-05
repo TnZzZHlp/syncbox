@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     manifest::{
-        Manifest,
+        LocalRoot, Manifest,
         causal::{MAX_STATE_BYTES, State},
     },
     types::ShareId,
@@ -20,8 +20,8 @@ use crate::{
 use super::{
     DataPaths, SMALL_STATE_MAX_BYTES,
     atomic::{
-        atomic_replace, atomic_write_json_bounded, atomic_write_with, create_secure_dir, read_json,
-        sync_parent_directory,
+        atomic_replace, atomic_write_json_bounded, atomic_write_named, atomic_write_with,
+        create_secure_dir, read_json, read_limited, sync_parent_directory,
     },
 };
 
@@ -211,6 +211,26 @@ impl DataPaths {
         atomic_write_with(&self.object_path(share, hash)?, true, write)
     }
 
+    pub(crate) fn capture_scanned_object<T>(
+        &self,
+        share: ShareId,
+        capture: impl FnOnce(&mut File) -> Result<(T, Option<String>)>,
+    ) -> Result<T> {
+        atomic_write_named(
+            &self.object_root(share),
+            Some(std::ffi::OsStr::new("capture")),
+            true,
+            |output| {
+                let (result, hash) = capture(output)?;
+                let destination = hash
+                    .as_deref()
+                    .map(|hash| self.object_path(share, hash))
+                    .transpose()?;
+                Ok((result, destination))
+            },
+        )
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn prepare_object_batch(&self, share: ShareId) -> Result<()> {
         let root = self.object_root(share);
@@ -243,14 +263,45 @@ impl DataPaths {
         sync_parent_directory(&self.object_root(share))
     }
 
+    fn object_index_path(&self, share: ShareId, hash: &str) -> Result<PathBuf> {
+        Ok(self.object_path(share, hash)?.with_extension("chunks-v1"))
+    }
+
+    pub(crate) fn load_object_index(
+        &self,
+        share: ShareId,
+        hash: &str,
+        size: u64,
+    ) -> Option<Vec<u8>> {
+        let len = crate::chunk_hashes::index_len(size)?;
+        let path = self.object_index_path(share, hash).ok()?;
+        let root = LocalRoot::open(path.parent()?).ok()?;
+        let file = root.open_file(path.file_name()?.to_str()?).ok()?;
+        if file.metadata().ok()?.len() != len as u64 {
+            return None;
+        }
+        let index = read_limited(file, &path, len, len as u64).ok()?;
+        (index.len() == len).then_some(index)
+    }
+
+    pub(crate) fn save_object_index(&self, share: ShareId, hash: &str, index: &[u8]) {
+        let result = self
+            .object_index_path(share, hash)
+            .and_then(|path| super::atomic::atomic_write(&path, index, true));
+        if let Err(error) = result {
+            tracing::debug!(%share, %error, "unable to cache content chunk index");
+        }
+    }
+
     pub(crate) fn prune_objects(&self, share: ShareId, keep: &BTreeMap<&str, u64>) -> Result<()> {
         let root = self.object_root(share);
         let mut removed = false;
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name.to_str().is_some_and(|name| !keep.contains_key(name))
-                && entry.file_type()?.is_file()
+            if name.to_str().is_some_and(|name| {
+                !keep.contains_key(name.strip_suffix(".chunks-v1").unwrap_or(name))
+            }) && entry.file_type()?.is_file()
             {
                 fs::remove_file(entry.path())?;
                 removed = true;

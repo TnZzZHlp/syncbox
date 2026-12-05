@@ -52,7 +52,7 @@ pub struct ActiveShare {
     pub(crate) network_generation: Arc<AtomicU64>,
     pub(crate) peer_schedule: Arc<Mutex<HashMap<EndpointId, PeerSchedule>>>,
     pub(crate) connections: Arc<ConnectionPool>,
-    pub(crate) scan_dirty: Arc<AtomicBool>,
+    pub(super) scan_deadline: Arc<std::sync::Mutex<Option<Instant>>>,
     pub(crate) watcher_active: Arc<AtomicBool>,
     pub(crate) last_scan: Arc<Mutex<Option<Instant>>>,
     pub(crate) local_endpoint_id: EndpointId,
@@ -65,6 +65,13 @@ pub(super) struct ShareRuntime {
 }
 
 impl ActiveShare {
+    pub(super) fn scan_deadline(&self) -> Option<Instant> {
+        *self
+            .scan_deadline
+            .lock()
+            .expect("scan deadline lock poisoned")
+    }
+
     pub(super) fn connected_peer_ids(&self) -> Result<BTreeSet<EndpointId>> {
         self.runtime
             .lock()

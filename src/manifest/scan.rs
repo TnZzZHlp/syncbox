@@ -40,6 +40,20 @@ pub fn scan_live_manifest(
     now_ms: u64,
     hashes: &mut ScanHashes,
 ) -> Result<Manifest> {
+    let mut buffer = vec![0; HASH_BUFFER_SIZE];
+    scan_live_manifest_using(root, share, endpoint, now_ms, hashes, |_, file, _| {
+        hash_file(file, &mut buffer)
+    })
+}
+
+pub fn scan_live_manifest_using(
+    root: &Path,
+    share: ShareId,
+    endpoint: &EndpointId,
+    now_ms: u64,
+    hashes: &mut ScanHashes,
+    mut hash: impl FnMut(&str, &mut File, u64) -> Result<String>,
+) -> Result<Manifest> {
     let source = LocalRoot::open(root)?;
     #[cfg(windows)]
     let cache_supported = windows::hash_cache_supported(&source);
@@ -49,7 +63,6 @@ pub fn scan_live_manifest(
         counter: 0,
         author: *endpoint.as_bytes(),
     };
-    let mut hash_buffer = Vec::new();
     let mut cache_hits = 0;
     let mut hash_updates = BTreeMap::new();
     let mut hash_evictions = Vec::new();
@@ -121,9 +134,6 @@ pub fn scan_live_manifest(
                     permissions_from_metadata(&metadata),
                 )
             } else {
-                if hash_buffer.is_empty() {
-                    hash_buffer.resize(HASH_BUFFER_SIZE, 0);
-                }
                 #[cfg(not(windows))]
                 let stamp_matches = |_: &File, metadata: &fs::Metadata| {
                     stamp.is_none_or(|stamp| ScanStamp::new(metadata) == Some(stamp))
@@ -135,7 +145,6 @@ pub fn scan_live_manifest(
                 let result = hash_stable_file(
                     entry.path(),
                     &metadata,
-                    &mut hash_buffer,
                     || {
                         #[cfg(windows)]
                         if stamp.is_some() {
@@ -144,6 +153,7 @@ pub fn scan_live_manifest(
                         source.open_file(&path)
                     },
                     stamp_matches,
+                    |file| hash(&path, file, metadata.len()),
                 )?;
                 #[cfg(not(windows))]
                 if let Some(stamp) = stamp
@@ -184,9 +194,9 @@ pub fn scan_live_manifest(
 fn hash_stable_file(
     path: &Path,
     expected_metadata: &fs::Metadata,
-    buffer: &mut [u8],
     open: impl Fn() -> Result<File>,
     stamp_matches: impl Fn(&File, &fs::Metadata) -> bool,
+    mut hash: impl FnMut(&mut File) -> Result<String>,
 ) -> Result<(u64, u64, String, Option<u16>)> {
     let first_size = expected_metadata.len();
     let first_modified = modified_at_ns(expected_metadata);
@@ -198,16 +208,8 @@ fn hash_stable_file(
         if !stamp_matches(&file, &file.metadata()?) {
             continue;
         }
-        let mut hasher = Sha256::new();
-        loop {
-            let count = file
-                .read(buffer)
-                .with_context(|| format!("unable to read local file {}", path.display()))?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
+        let hash = hash(&mut file)
+            .with_context(|| format!("unable to hash local file {}", path.display()))?;
         let after = file
             .metadata()
             .with_context(|| format!("unable to inspect local file {}", path.display()))?;
@@ -216,18 +218,24 @@ fn hash_stable_file(
             && stamp_matches(&file, &after)
             && first_permissions == permissions_from_metadata(&after)
         {
-            return Ok((
-                first_size,
-                first_modified,
-                hex::encode(hasher.finalize()),
-                first_permissions,
-            ));
+            return Ok((first_size, first_modified, hash, first_permissions));
         }
     }
     bail!(
         "local file changed while it was being scanned: {}",
         path.display()
     )
+}
+
+pub fn hash_file(mut input: impl Read, buffer: &mut [u8]) -> Result<String> {
+    let mut hasher = Sha256::new();
+    loop {
+        let count = input.read(buffer)?;
+        if count == 0 {
+            return Ok(hex::encode(hasher.finalize()));
+        }
+        hasher.update(&buffer[..count]);
+    }
 }
 
 #[cfg(unix)]

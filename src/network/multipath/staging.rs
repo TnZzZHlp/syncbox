@@ -18,8 +18,17 @@ use super::{
         transfer::{copy_partial, ensure_partial_file, partial_path, partial_size},
         wire::{TransferFile, validate_transfer_file_shapes},
     },
+    delta::DeltaPlan,
     scheduler::ChunkKey,
 };
+
+struct DeltaScratch(PathBuf);
+
+impl Drop for DeltaScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 pub(super) struct StagedFile {
     file: TransferFile,
@@ -29,6 +38,7 @@ pub(super) struct StagedFile {
     output: Option<File>,
     scratch: Option<(PathBuf, File)>,
     ranges: BTreeMap<u64, u64>,
+    delta: Option<DeltaScratch>,
 }
 
 pub(super) enum InstallOutcome {
@@ -42,6 +52,8 @@ pub(super) struct VerifiedPartial {
     file: TransferFile,
     path: PathBuf,
     stamp: FileStamp,
+    index: Option<Vec<u8>>,
+    _delta: Option<DeltaScratch>,
 }
 
 #[cfg(target_os = "linux")]
@@ -64,9 +76,17 @@ impl VerifiedPartial {
             }
             Err(error) => Err(error),
             Ok(()) => {
-                share
-                    .causal_object_checks
-                    .record_promotion(share, &self.file.sha256, &self.stamp)
+                share.causal_object_checks.record_promotion(
+                    share,
+                    &self.file.sha256,
+                    &self.stamp,
+                )?;
+                if let Some(index) = &self.index {
+                    share
+                        .paths
+                        .save_object_index(share.share_id, &self.file.sha256, index);
+                }
+                Ok(())
             }
         }
     }
@@ -104,6 +124,7 @@ impl StagedFile {
             "transfer partial no longer contains its resume prefix"
         );
         remove_stale_scratch(&partial.with_extension("ranges"))?;
+        remove_stale_scratch(&partial.with_extension("delta"))?;
         let mut output = ensure_partial_file(&partial, file.offset)?;
         output.seek(SeekFrom::Start(file.offset))?;
         Ok(Self {
@@ -114,11 +135,46 @@ impl StagedFile {
             output: Some(output),
             scratch: None,
             ranges: BTreeMap::new(),
+            delta: None,
+        })
+    }
+
+    pub(super) fn with_delta(
+        share: &Arc<ActiveShare>,
+        object: usize,
+        file: TransferFile,
+        plan: &DeltaPlan,
+    ) -> Result<Self> {
+        let path = partial_path(share, &file.path, &file.sha256).with_extension("delta");
+        remove_stale_scratch(&path)?;
+        let mut output = ensure_partial_file(&path, 0)?;
+        let delta = DeltaScratch(path.clone());
+        plan.seed(&mut output, file.size)?;
+        let remaining = plan
+            .missing
+            .iter()
+            .map(|&offset| {
+                u64::from(
+                    ChunkKey::at(object, &file, offset)
+                        .expect("aligned delta range")
+                        .length,
+                )
+            })
+            .sum();
+        Ok(Self {
+            file,
+            partial: path,
+            prefix: 0,
+            remaining,
+            output: Some(output),
+            scratch: None,
+            ranges: BTreeMap::new(),
+            delta: Some(delta),
         })
     }
 
     pub(super) const fn complete(&self) -> bool {
-        self.prefix == self.file.size
+        self.remaining == 0
     }
 
     pub(super) const fn remaining(&self) -> u64 {
@@ -131,6 +187,13 @@ impl StagedFile {
                 && ChunkKey::at(key.object, &self.file, key.offset) == Some(key),
             "unexpected staged chunk range"
         );
+        if self.delta.is_some() {
+            let output = self.output.as_mut().expect("staging output is open");
+            output.seek(SeekFrom::Start(key.offset))?;
+            output.write_all(data)?;
+            self.remaining -= u64::from(key.length);
+            return Ok(());
+        }
         if key.offset < self.prefix
             || self
                 .ranges
@@ -156,8 +219,16 @@ impl StagedFile {
     pub(super) fn prepare(mut self, share: &ActiveShare, batch: bool) -> Result<InstallOutcome> {
         ensure!(self.complete(), "transfer completed with missing chunks");
         #[cfg(target_os = "linux")]
+        if self.delta.is_some() && !batch {
+            let partial = self.verify_fresh(true)?;
+            share.paths.prepare_object_batch(share.share_id)?;
+            partial.promote(share)?;
+            share.paths.flush_objects(share.share_id)?;
+            return Ok(InstallOutcome::Installed);
+        }
+        #[cfg(target_os = "linux")]
         if batch && self.file.offset == 0 {
-            return self.verify_fresh().map(InstallOutcome::Pending);
+            return self.verify_fresh(false).map(InstallOutcome::Pending);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = batch;
@@ -167,7 +238,7 @@ impl StagedFile {
     }
 
     #[cfg(target_os = "linux")]
-    fn verify_fresh(mut self) -> Result<VerifiedPartial> {
+    fn verify_fresh(mut self, sync: bool) -> Result<VerifiedPartial> {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let mut input = self.output.take().expect("staging output is open");
@@ -186,7 +257,10 @@ impl StagedFile {
             "transfer partial has an invalid size"
         );
         input.rewind()?;
-        check_partial(&self.partial, &self.file, &input, &mut std::io::sink())?;
+        let index = check_partial(&self.partial, &self.file, &input, &mut std::io::sink())?;
+        if sync {
+            input.sync_all()?;
+        }
         ensure!(
             FileStamp::new(&input.metadata()?) == Some(before),
             "transfer partial changed during verification"
@@ -195,6 +269,8 @@ impl StagedFile {
             file: self.file.clone(),
             path: self.partial.clone(),
             stamp: before,
+            index,
+            _delta: self.delta.take(),
         })
     }
 
@@ -260,6 +336,7 @@ impl StagedFile {
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
+        drop(self.output.take());
         if let Some((path, file)) = self.scratch.take() {
             drop(file);
             let _ = fs::remove_file(path);
@@ -268,11 +345,16 @@ impl Drop for StagedFile {
 }
 
 fn install_partial(share: &ActiveShare, file: &TransferFile, partial: &Path) -> Result<()> {
-    share
+    let index = share
         .causal_object_checks
         .write_verified(share, &file.sha256, |output| {
             copy_partial(partial, file, output)
         })?;
+    if let Some(index) = index {
+        share
+            .paths
+            .save_object_index(share.share_id, &file.sha256, &index);
+    }
     fs::remove_file(partial)?;
     Ok(())
 }

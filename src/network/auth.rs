@@ -307,7 +307,7 @@ impl<'a> Transcript<'a> {
     fn proof(&self, response: Option<(&[u8; 32], &[u8; CT_LENGTH])>) -> [u8; 32] {
         let mut mac = Hmac::<Sha256>::new_from_slice(self.config.share_secret.as_bytes())
             .expect("HMAC accepts a fixed-size key");
-        mac.update(b"syncbox/auth/v10/pq");
+        mac.update(b"syncbox/auth/v11/pq");
         mac.update(if response.is_some() {
             b"server"
         } else {
@@ -336,7 +336,7 @@ impl<'a> Transcript<'a> {
     }
 
     fn key_material(&self, shared: &B32, server_nonce: &[u8; 32]) -> Zeroizing<[u8; 72]> {
-        let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key("syncbox pq-stream v10"));
+        let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key("syncbox pq-stream v11"));
         hasher.update(shared);
         hasher.update(self.config.share_secret.as_bytes());
         for field in self.prefix() {

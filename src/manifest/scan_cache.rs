@@ -26,6 +26,18 @@ impl ScanHashes {
         (*cached == stamp).then_some(hash)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn matches_file(
+        &self,
+        path: &str,
+        metadata: &std::fs::Metadata,
+        hash: &str,
+    ) -> bool {
+        Self::cacheable_stamp(ScanStamp::new(metadata), super::current_time_ms())
+            .and_then(|stamp| self.get(path, stamp))
+            == Some(hash)
+    }
+
     pub(super) fn update(
         &mut self,
         hits: usize,

@@ -39,6 +39,7 @@ pub(super) struct ObjectTask {
     pub(super) batches: HashSet<SourceId>,
     pub(super) contributors: HashSet<EndpointId>,
     pub(super) mode: DownloadMode,
+    pub(super) reuse: Reuse,
     pub(super) state: ObjectState,
 }
 
@@ -50,6 +51,13 @@ pub(super) enum ObjectState {
     Staged,
     Completed,
     Failed(Arc<str>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reuse {
+    Eligible,
+    Seeded,
+    Disabled,
 }
 
 pub(super) enum DownloadMode {
@@ -257,6 +265,7 @@ impl Objects {
                             DownloadMode::SingleSourceFallback,
                         ),
                         state: ObjectState::Queued,
+                        reuse: Reuse::Eligible,
                     },
                 );
                 id

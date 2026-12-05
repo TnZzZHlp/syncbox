@@ -138,13 +138,23 @@ pub(super) fn atomic_write_with<T>(
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("persistent state path has no parent"))?;
+    atomic_write_named(parent, path.file_name(), private, |file| {
+        Ok((write(file)?, Some(path.to_owned())))
+    })
+}
+
+pub(super) fn atomic_write_named<T>(
+    parent: &Path,
+    name: Option<&std::ffi::OsStr>,
+    private: bool,
+    write: impl FnOnce(&mut File) -> Result<(T, Option<std::path::PathBuf>)>,
+) -> Result<T> {
     create_secure_dir(parent)?;
 
     let suffix: u64 = rand::rng().random();
     let temporary = parent.join(format!(
         ".{}.{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
+        name.and_then(|name| name.to_str())
             .unwrap_or("syncbox-state"),
         std::process::id(),
         suffix
@@ -162,12 +172,17 @@ pub(super) fn atomic_write_with<T>(
                 )
             })?;
         set_file_permissions(&file, private)?;
-        let result = write(&mut file).with_context(|| {
+        let (result, destination) = write(&mut file).with_context(|| {
             format!(
                 "unable to write temporary state file {}",
                 temporary.display()
             )
         })?;
+        let Some(path) = destination else {
+            drop(file);
+            fs::remove_file(&temporary)?;
+            return Ok(result);
+        };
         file.sync_all().with_context(|| {
             format!(
                 "unable to flush temporary state file {}",
@@ -175,7 +190,7 @@ pub(super) fn atomic_write_with<T>(
             )
         })?;
         drop(file);
-        atomic_replace(&temporary, path).with_context(|| {
+        atomic_replace(&temporary, &path).with_context(|| {
             format!(
                 "unable to atomically replace persistent state {}",
                 path.display()

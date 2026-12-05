@@ -29,7 +29,8 @@ use crate::{
 };
 
 use super::super::{
-    objects::{ObjectState, Objects},
+    delta::DeltaPlan,
+    objects::{ObjectState, Objects, Reuse},
     paths::direct_candidates,
     scheduler::{Assignment, ObjectId, PathId, SourceId},
     staging::{InstallOutcome, StagedFile},
@@ -51,6 +52,7 @@ struct Batch {
 
 struct PeerSource {
     grant: BatchId,
+    deltas: HashMap<String, DeltaPlan>,
     connection: Connection,
     config: Arc<ShareConfig>,
     addresses: VecDeque<SocketAddr>,
@@ -213,6 +215,7 @@ impl Actor {
                 batch,
                 connection,
                 addresses,
+                deltas,
                 done,
             } => {
                 if done.is_closed() {
@@ -236,6 +239,7 @@ impl Actor {
                 let main = self.transfers.main(id, &self.endpoint, connection.clone());
                 planned.source = Some(PeerSource {
                     grant: batch,
+                    deltas,
                     connection,
                     config,
                     addresses,
@@ -404,7 +408,16 @@ impl Actor {
                             continue;
                         }
                         let bytes = match &task.state {
-                            ObjectState::Queued => grant.size - grant.offset,
+                            ObjectState::Queued => match source.deltas.get(&grant.sha256) {
+                                Some(plan)
+                                    if task.reuse == Reuse::Eligible
+                                        && task.fallback().is_none() =>
+                                {
+                                    (plan.missing.len() as u64)
+                                        * u64::from(crate::chunk_hashes::CHUNK_BYTES)
+                                }
+                                _ => grant.size - grant.offset,
+                            },
                             ObjectState::Downloading(staged) => staged.remaining(),
                             _ => continue,
                         };
@@ -574,12 +587,43 @@ impl Actor {
         queued.sort_unstable_by_key(|&(count, id, _)| (count, id));
         for (count, id, sources) in queued.into_iter().take(slots) {
             let task = self.objects.tasks.get_mut(&id).expect("object exists");
-            match run_blocking(|| StagedFile::new(&self.share, task.file.clone())) {
+            let mut missing = None;
+            let staged = run_blocking(|| {
+                if task.reuse == Reuse::Eligible
+                    && task.fallback().is_none()
+                    && task.file.offset == 0
+                {
+                    let delta = sources.iter().find_map(|source| {
+                        self.batches
+                            .get_mut(source)?
+                            .source
+                            .as_mut()?
+                            .deltas
+                            .remove(&task.file.sha256)
+                    });
+                    if let Some(delta) = delta {
+                        match StagedFile::with_delta(&self.share, id, task.file.clone(), &delta) {
+                            Ok(staged) => {
+                                task.reuse = Reuse::Seeded;
+                                missing = Some(delta.missing);
+                                return Ok(staged);
+                            }
+                            Err(error) => {
+                                debug!(hash = %task.file.sha256, %error, "delta base could not be reused");
+                            }
+                        }
+                    }
+                }
+                StagedFile::new(&self.share, task.file.clone())
+            });
+            match staged {
                 Ok(staged) if staged.complete() => {
                     self.verify(id, staged);
                 }
                 Ok(staged) => {
-                    self.transfers.scheduler.start_object(id, task.file.clone());
+                    self.transfers
+                        .scheduler
+                        .start_object(id, task.file.clone(), missing);
                     self.transfers.scheduler.set_sources(id, sources, count);
                     task.state = ObjectState::Downloading(staged);
                 }
@@ -773,6 +817,13 @@ impl Actor {
             task.state = ObjectState::Failed(format!("{error:#}").into());
             return;
         };
+        if task.reuse == Reuse::Seeded {
+            task.reuse = Reuse::Disabled;
+            task.contributors.clear();
+            task.state = ObjectState::Queued;
+            debug!(hash = %task.file.sha256, "delta verification failed; retrying without reuse");
+            return;
+        }
         let contributors = task.contributors.len();
         let bad = task.retry_corrupt(mismatch.to_string().into());
         if matches!(task.state, ObjectState::Failed(_)) {
