@@ -46,6 +46,8 @@ pub(super) enum ObjectState {
     Queued,
     Downloading(StagedFile),
     Verifying,
+    #[cfg(target_os = "linux")]
+    Staged,
     Completed,
     Failed(Arc<str>),
 }

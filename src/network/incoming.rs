@@ -192,16 +192,6 @@ async fn handle_sync_stream(
         return Ok(());
     }
     ensure!(
-        !incoming.chunk_only,
-        "only chunk data streams may be opened on an outbound connection"
-    );
-    let _control = timeout(STREAM_QUEUE_TIMEOUT, incoming.limits.controls.acquire()).await??;
-    info!(
-        share_id = %share.share_id,
-        peer_endpoint_id = %peer_endpoint_id,
-        "incoming peer authentication completed"
-    );
-    ensure!(
         matches!(
             mode,
             SessionMode::Causal {
@@ -209,6 +199,18 @@ async fn handle_sync_stream(
             }
         ),
         "share requires the causal synchronization protocol"
+    );
+    if incoming.chunk_only {
+        debug!(peer_endpoint_id = %peer_endpoint_id, "ignoring reciprocal control stream on a chunk-only connection");
+        send.reset();
+        recv.stop();
+        return Ok(());
+    }
+    let _control = timeout(STREAM_QUEUE_TIMEOUT, incoming.limits.controls.acquire()).await??;
+    info!(
+        share_id = %share.share_id,
+        peer_endpoint_id = %peer_endpoint_id,
+        "incoming peer authentication completed"
     );
     causal::synchronize(
         Session {

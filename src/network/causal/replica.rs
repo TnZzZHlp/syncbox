@@ -29,7 +29,7 @@ pub(super) struct MissingObjects(pub usize);
 fn require_objects(share: &ActiveShare, state: &State) -> Result<()> {
     let missing = missing_objects(share, state)?;
     ensure!(missing == 0, MissingObjects(missing));
-    Ok(())
+    share.paths.flush_objects(share.share_id)
 }
 
 fn missing_objects(share: &ActiveShare, state: &State) -> Result<usize> {

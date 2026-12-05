@@ -211,6 +211,38 @@ impl DataPaths {
         atomic_write_with(&self.object_path(share, hash)?, true, write)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_object_batch(&self, share: ShareId) -> Result<()> {
+        let root = self.object_root(share);
+        let existed = match fs::symlink_metadata(&root) {
+            Ok(metadata) => {
+                ensure!(metadata.is_dir(), "invalid private object directory");
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        create_secure_dir(&root)?;
+        if !existed {
+            sync_parent_directory(&self.share_dir(share))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn promote_object(&self, share: ShareId, hash: &str, partial: &Path) -> Result<()> {
+        ensure!(
+            partial.parent() == Some(self.share_tmp_dir(share).as_path()),
+            "content object must be staged in the private transfer directory"
+        );
+        atomic_replace(partial, &self.object_path(share, hash)?)?;
+        Ok(())
+    }
+
+    pub(crate) fn flush_objects(&self, share: ShareId) -> Result<()> {
+        sync_parent_directory(&self.object_root(share))
+    }
+
     pub(crate) fn prune_objects(&self, share: ShareId, keep: &BTreeMap<&str, u64>) -> Result<()> {
         let root = self.object_root(share);
         let mut removed = false;

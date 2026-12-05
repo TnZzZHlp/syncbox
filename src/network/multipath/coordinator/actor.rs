@@ -15,6 +15,11 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
+#[cfg(target_os = "linux")]
+use super::super::staging::{VerifiedPartial, publish_batch};
+#[cfg(target_os = "linux")]
+use crate::{network::batch::MIN_DURABILITY_BATCH_FILES, storage::PayloadBatch};
+
 use crate::{
     network::{
         download_rates::DownloadCounter, run_blocking, state::ActiveShare,
@@ -27,7 +32,7 @@ use super::super::{
     objects::{ObjectState, Objects},
     paths::direct_candidates,
     scheduler::{Assignment, ObjectId, PathId, SourceId},
-    staging::StagedFile,
+    staging::{InstallOutcome, StagedFile},
     transfers::{AttemptResult, ChunkResult, Dial, Transfers},
 };
 use super::{BatchId, Command, FreshGrantRequired};
@@ -35,6 +40,8 @@ use super::{BatchId, Command, FreshGrantRequired};
 const MAX_ACTIVE_OBJECTS: usize = 16;
 const MIN_DIRECT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_READY_CHUNKS: usize = 8;
+#[cfg(target_os = "linux")]
+const MAX_PENDING_OBJECTS: usize = 512;
 
 struct Batch {
     peer: EndpointId,
@@ -62,8 +69,12 @@ struct Actor {
     batches: BTreeMap<SourceId, Batch>,
     objects: Objects,
     transfers: Transfers,
-    verifying: JoinSet<Result<()>>,
+    verifying: JoinSet<Result<InstallOutcome>>,
     verification_ids: HashMap<Id, ObjectId>,
+    #[cfg(target_os = "linux")]
+    payloads: Option<PayloadBatch>,
+    #[cfg(target_os = "linux")]
+    pending: Vec<(ObjectId, VerifiedPartial)>,
     buffer: Vec<u8>,
 }
 
@@ -72,6 +83,9 @@ pub(super) async fn run(
     share: Arc<ActiveShare>,
     mut commands: mpsc::UnboundedReceiver<Command>,
 ) {
+    #[cfg(target_os = "linux")]
+    let payloads =
+        run_blocking(|| PayloadBatch::open(&share.paths.share_tmp_dir(share.share_id))).ok();
     let mut actor = Actor {
         endpoint,
         share,
@@ -80,6 +94,10 @@ pub(super) async fn run(
         transfers: Transfers::default(),
         verifying: JoinSet::new(),
         verification_ids: HashMap::new(),
+        #[cfg(target_os = "linux")]
+        payloads,
+        #[cfg(target_os = "linux")]
+        pending: Vec::new(),
         buffer: Vec::new(),
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -134,6 +152,10 @@ pub(super) async fn run(
         };
         if reconcile {
             actor.settle();
+            #[cfg(target_os = "linux")]
+            if actor.publish_ready().await {
+                actor.settle();
+            }
         }
     }
 }
@@ -279,8 +301,16 @@ impl Actor {
             .tasks
             .iter()
             .filter_map(|(&id, task)| {
-                (task.batches.is_empty() && !matches!(task.state, ObjectState::Verifying))
-                    .then_some(id)
+                if task.batches.is_empty() {
+                    match task.state {
+                        ObjectState::Verifying => None,
+                        #[cfg(target_os = "linux")]
+                        ObjectState::Staged => None,
+                        _ => Some(id),
+                    }
+                } else {
+                    None
+                }
             })
             .collect();
         for id in unused {
@@ -459,6 +489,8 @@ impl Actor {
             let task = &self.objects.tasks[&id];
             match task.state {
                 ObjectState::Completed | ObjectState::Failed(_) => continue,
+                #[cfg(target_os = "linux")]
+                ObjectState::Staged => continue,
                 ObjectState::Verifying => {
                     slots -= 1;
                     continue;
@@ -650,12 +682,22 @@ impl Actor {
             .state = ObjectState::Verifying;
         self.remove_work(id);
         let share = Arc::clone(&self.share);
+        #[cfg(target_os = "linux")]
+        let batch = self.payloads.is_some()
+            && self.objects.tasks[&id]
+                .batches
+                .iter()
+                .any(|source| self.batches[source].files.len() >= MIN_DURABILITY_BATCH_FILES);
+        #[cfg(not(target_os = "linux"))]
+        let batch = false;
         let worker = self.verifying.spawn(async move {
             let pin = Arc::clone(&share.causal_object_gate).read_owned().await;
             tokio::task::spawn_blocking(move || {
                 let _pin = pin;
-                let result = staged.install(&share);
-                share.causal_objects_dirty.store(true, Ordering::Release);
+                let result = staged.prepare(&share, batch);
+                if matches!(&result, Ok(InstallOutcome::Installed) | Err(_)) {
+                    share.causal_objects_dirty.store(true, Ordering::Release);
+                }
                 result
             })
             .await?
@@ -663,11 +705,69 @@ impl Actor {
         self.verification_ids.insert(worker.id(), id);
     }
 
-    fn verified(&mut self, id: ObjectId, result: Result<()>) {
+    #[cfg(target_os = "linux")]
+    async fn publish_ready(&mut self) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        let ready = self.pending.len() >= MAX_PENDING_OBJECTS
+            || self.batches.is_empty()
+            || self.batches.values().any(|batch| {
+                batch.source.is_some()
+                    && batch.files.keys().all(|id| {
+                        matches!(
+                            self.objects.tasks[id].state,
+                            ObjectState::Staged | ObjectState::Completed
+                        )
+                    })
+            });
+        if !ready {
+            return false;
+        }
+        let share = &self.share;
+        let pin = share.causal_object_gate.read().await;
+        let pending = std::mem::take(&mut self.pending);
+        let results = run_blocking(|| {
+            publish_batch(
+                share,
+                &mut self.payloads,
+                pending.iter().map(|(_, object)| object),
+            )
+        });
+        drop(pin);
+        for (index, (id, _)) in pending.into_iter().enumerate() {
+            let result = match &results {
+                Ok(results) => results[index]
+                    .as_ref()
+                    .map_err(|error| format!("{error:#}")),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            self.objects
+                .tasks
+                .get_mut(&id)
+                .expect("object exists")
+                .state = match result {
+                Ok(()) => ObjectState::Completed,
+                Err(message) => ObjectState::Failed(message.into()),
+            };
+        }
+        true
+    }
+
+    fn verified(&mut self, id: ObjectId, result: Result<InstallOutcome>) {
         let task = self.objects.tasks.get_mut(&id).expect("object exists");
-        let Err(error) = result else {
-            task.state = ObjectState::Completed;
-            return;
+        let error = match result {
+            Ok(InstallOutcome::Installed) => {
+                task.state = ObjectState::Completed;
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            Ok(InstallOutcome::Pending(partial)) => {
+                task.state = ObjectState::Staged;
+                self.pending.push((id, partial));
+                return;
+            }
+            Err(error) => error,
         };
         let Some(mismatch) = error.downcast_ref::<PartialHashMismatch>() else {
             task.state = ObjectState::Failed(format!("{error:#}").into());

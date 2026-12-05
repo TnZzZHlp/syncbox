@@ -122,6 +122,15 @@ pub(super) fn copy_partial(
     }
     let source = fs::File::open(path)
         .with_context(|| format!("unable to open transfer partial {}", path.display()))?;
+    check_partial(path, file, source, output)
+}
+
+pub(super) fn check_partial(
+    path: &Path,
+    file: &TransferFile,
+    source: impl std::io::Read,
+    output: &mut impl Write,
+) -> Result<()> {
     let result = copy_verified(source, output, file.size, &file.sha256);
     if result
         .as_ref()

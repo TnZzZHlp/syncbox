@@ -344,3 +344,62 @@ fn mixed_hash_failure_restarts_from_zero_and_only_excludes_a_proven_bad_peer() {
     assert!(!task.excluded(second));
     assert!(matches!(task.state, ObjectState::Queued));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verified_partials_are_published_together_by_the_durability_batch() {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    use sha2::{Digest as _, Sha256};
+
+    use crate::{
+        manifest::Manifest, network::tests::active_share, storage::PayloadBatch, types::ShareId,
+    };
+
+    use super::staging::{InstallOutcome, publish_batch};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("share");
+    fs::create_dir(&root).unwrap();
+    let share_id = ShareId::random();
+    let share = active_share(
+        &root,
+        Manifest::empty(share_id, 0),
+        iroh::SecretKey::from_bytes(&[31; 32]).public(),
+    );
+    let mut batch = Some(PayloadBatch::open(&share.paths.share_tmp_dir(share_id)).unwrap());
+    let staged = [b"one", b"two"].map(|bytes| {
+        let hash = hex::encode(Sha256::digest(bytes));
+        let target = share.paths.object_path(share_id, &hash).unwrap();
+        let file = TransferFile {
+            path: hash.clone(),
+            sha256: hash,
+            size: bytes.len() as u64,
+            offset: 0,
+        };
+        let key = ChunkKey::at(0, &file, 0).unwrap();
+        let mut partial = StagedFile::new(&share, file).unwrap();
+        partial.write(key, bytes, &mut Vec::new()).unwrap();
+        let InstallOutcome::Pending(verified) = partial.prepare(&share, true).unwrap() else {
+            panic!("fresh payload should wait for batch publication");
+        };
+        assert!(!target.exists());
+        (verified, target, bytes)
+    });
+    for result in publish_batch(
+        &share,
+        &mut batch,
+        staged.iter().map(|(object, _, _)| object),
+    )
+    .unwrap()
+    {
+        result.unwrap();
+    }
+    for (_, target, bytes) in staged {
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert_eq!(
+            fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}

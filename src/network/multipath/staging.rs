@@ -8,6 +8,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
+#[cfg(target_os = "linux")]
+use crate::{network::transfer::check_partial, storage::PayloadBatch, types::FileStamp};
+
 use super::{
     super::{
         HASH_BUFFER_BYTES,
@@ -26,6 +29,69 @@ pub(super) struct StagedFile {
     output: Option<File>,
     scratch: Option<(PathBuf, File)>,
     ranges: BTreeMap<u64, u64>,
+}
+
+pub(super) enum InstallOutcome {
+    Installed,
+    #[cfg(target_os = "linux")]
+    Pending(VerifiedPartial),
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct VerifiedPartial {
+    file: TransferFile,
+    path: PathBuf,
+    stamp: FileStamp,
+}
+
+#[cfg(target_os = "linux")]
+impl VerifiedPartial {
+    fn promote(&self, share: &ActiveShare) -> Result<()> {
+        ensure!(
+            FileStamp::new(&fs::symlink_metadata(&self.path)?) == Some(self.stamp),
+            "verified transfer partial changed before publication"
+        );
+        match share
+            .paths
+            .promote_object(share.share_id, &self.file.sha256, &self.path)
+        {
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::CrossesDevices) =>
+            {
+                install_partial(share, &self.file, &self.path)
+            }
+            Err(error) => Err(error),
+            Ok(()) => {
+                share
+                    .causal_object_checks
+                    .record_promotion(share, &self.file.sha256, &self.stamp)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn publish_batch<'a>(
+    share: &ActiveShare,
+    payloads: &mut Option<PayloadBatch>,
+    files: impl IntoIterator<Item = &'a VerifiedPartial>,
+) -> Result<Vec<Result<()>>> {
+    let batch = payloads
+        .as_ref()
+        .context("staged object batch previously failed to flush")?;
+    if let Err(error) = batch.flush() {
+        *payloads = None;
+        return Err(error);
+    }
+    share.paths.prepare_object_batch(share.share_id)?;
+    let result = files.into_iter().map(|file| file.promote(share)).collect();
+    share
+        .causal_objects_dirty
+        .store(true, std::sync::atomic::Ordering::Release);
+    share.paths.flush_objects(share.share_id)?;
+    Ok(result)
 }
 
 impl StagedFile {
@@ -87,16 +153,49 @@ impl StagedFile {
         self.extend_prefix(buffer)
     }
 
-    pub(super) fn install(mut self, share: &ActiveShare) -> Result<()> {
+    pub(super) fn prepare(mut self, share: &ActiveShare, batch: bool) -> Result<InstallOutcome> {
         ensure!(self.complete(), "transfer completed with missing chunks");
+        #[cfg(target_os = "linux")]
+        if batch && self.file.offset == 0 {
+            return self.verify_fresh().map(InstallOutcome::Pending);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = batch;
         drop(self.output.take());
-        share
-            .causal_object_checks
-            .write_verified(share, &self.file.sha256, |output| {
-                copy_partial(&self.partial, &self.file, output)
-            })?;
-        fs::remove_file(&self.partial)?;
-        Ok(())
+        install_partial(share, &self.file, &self.partial)?;
+        Ok(InstallOutcome::Installed)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_fresh(mut self) -> Result<VerifiedPartial> {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let mut input = self.output.take().expect("staging output is open");
+        let mut metadata = input.metadata()?;
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            input.set_permissions(fs::Permissions::from_mode(0o600))?;
+            metadata = input.metadata()?;
+        }
+        ensure!(
+            metadata.nlink() == 1,
+            "transfer partial has additional links"
+        );
+        let before = FileStamp::new(&metadata).context("invalid transfer partial")?;
+        ensure!(
+            before.size == self.file.size,
+            "transfer partial has an invalid size"
+        );
+        input.rewind()?;
+        check_partial(&self.partial, &self.file, &input, &mut std::io::sink())?;
+        ensure!(
+            FileStamp::new(&input.metadata()?) == Some(before),
+            "transfer partial changed during verification"
+        );
+        Ok(VerifiedPartial {
+            file: self.file.clone(),
+            path: self.partial.clone(),
+            stamp: before,
+        })
     }
 
     pub(super) fn discard(mut self) -> Result<()> {
@@ -166,6 +265,16 @@ impl Drop for StagedFile {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+fn install_partial(share: &ActiveShare, file: &TransferFile, partial: &Path) -> Result<()> {
+    share
+        .causal_object_checks
+        .write_verified(share, &file.sha256, |output| {
+            copy_partial(partial, file, output)
+        })?;
+    fs::remove_file(partial)?;
+    Ok(())
 }
 
 fn remove_stale_scratch(path: &Path) -> Result<()> {

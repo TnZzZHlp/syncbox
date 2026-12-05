@@ -92,6 +92,21 @@ impl ObjectChecks {
         Ok(valid)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::network) fn record_promotion(
+        &self,
+        share: &ActiveShare,
+        hash: &str,
+        before: &FileStamp,
+    ) -> Result<()> {
+        if let Some(after) = stamp(share, hash)?
+            && before.matches_after_rename(&after)
+        {
+            self.record(hash, true, Some(after))?;
+        }
+        Ok(())
+    }
+
     #[cfg_attr(not(unix), allow(clippy::unused_self))]
     pub(in crate::network) fn write_verified(
         &self,

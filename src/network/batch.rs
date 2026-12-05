@@ -1,5 +1,6 @@
 pub const MAX_TRANSFER_FILES: usize = 1024;
 pub const MAX_TRANSFER_BATCH_BYTES: u64 = 256 * 1024 * 1024;
+pub const MIN_DURABILITY_BATCH_FILES: usize = 8;
 
 #[derive(Default)]
 pub struct TransferBatch {

@@ -14,14 +14,18 @@ use crate::{
         causal::{LocalPaths, Value},
     },
     network::{
+        batch::{MIN_DURABILITY_BATCH_FILES, TransferBatch},
         local::{manifest_path_depth, safe_local_path, set_permissions},
         state::ActiveShare,
     },
-    storage::{Installation, flush_directory, replace_materialized},
+    storage::{Installation, PayloadBatch, flush_directory, replace_materialized},
     types::ShareId,
 };
 
 use super::{access::with_parent_access, read_causal_tree, replica::copy_verified};
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
 
 pub(super) fn snapshot(
     share: &Arc<ActiveShare>,
@@ -109,29 +113,7 @@ pub(super) fn install(
             changed_parents.insert(path);
         }
     }
-    for (path, value, existing) in files {
-        let stage = Staging::new(share, &root, path, pending.id)?;
-        match value {
-            Value::File {
-                sha256,
-                permissions,
-                size,
-            } => {
-                let source = share.paths.object_path(share.share_id, &sha256)?;
-                stage.replace(existing.as_ref(), false, |path| {
-                    create_file(path, permissions, |output| {
-                        copy_verified(File::open(&source)?, output, size, &sha256)
-                    })
-                })?;
-            }
-            Value::Symlink { target } => {
-                stage.replace(existing.as_ref(), false, |path| {
-                    create_symlink(path, &target)
-                })?;
-            }
-            Value::Directory { .. } => unreachable!(),
-        }
-    }
+    install_files(share, &root, pending.id, files)?;
     flush_parents(&root, changed_parents)?;
     for (path, permissions, existing) in dirs.into_iter().rev() {
         if existing.is_none() {
@@ -144,6 +126,79 @@ pub(super) fn install(
                 change_directory_mode(&path, permissions)
             })?;
         }
+    }
+    Ok(())
+}
+
+fn install_files(
+    share: &ActiveShare,
+    root: &Path,
+    id: ShareId,
+    files: Vec<(&str, Value, Option<Value>)>,
+) -> Result<()> {
+    let batch_payloads = cfg!(target_os = "linux")
+        && files
+            .iter()
+            .filter(|(_, value, _)| matches!(value, Value::File { .. }))
+            .take(MIN_DURABILITY_BATCH_FILES)
+            .count()
+            == MIN_DURABILITY_BATCH_FILES;
+    let mut batch = None;
+    let mut budget = TransferBatch::default();
+    let mut prepared = Vec::new();
+    for (path, value, existing) in files {
+        let stage = Staging::new(share, root, path, id)?;
+        match value {
+            Value::File {
+                sha256,
+                permissions,
+                size,
+            } => {
+                let file = MaterializedFile {
+                    source: share.paths.object_path(share.share_id, &sha256)?,
+                    sha256,
+                    size,
+                    permissions,
+                };
+                if !batch_payloads {
+                    stage.replace(existing.as_ref(), false, |path| file.create(path, None))?;
+                    continue;
+                }
+                let batch = match &batch {
+                    Some(batch) => batch,
+                    None => batch.insert(PayloadBatch::open(
+                        &share.paths.share_tmp_dir(share.share_id),
+                    )?),
+                };
+                if !budget.try_add(size) {
+                    publish_files(batch, &mut prepared)?;
+                    budget = TransferBatch::default();
+                    assert!(budget.try_add(size));
+                }
+                stage.prepare_private(|path| file.create(path, Some(batch)))?;
+                prepared.push((stage, existing, file));
+            }
+            Value::Symlink { target } => {
+                stage.replace(existing.as_ref(), false, |path| {
+                    create_symlink(path, &target)
+                })?;
+            }
+            Value::Directory { .. } => unreachable!(),
+        }
+    }
+    if let Some(batch) = batch {
+        publish_files(&batch, &mut prepared)?;
+    }
+    Ok(())
+}
+
+fn publish_files(
+    batch: &PayloadBatch,
+    prepared: &mut Vec<(Staging<'_>, Option<Value>, MaterializedFile)>,
+) -> Result<()> {
+    batch.flush()?;
+    for (stage, existing, file) in prepared.drain(..) {
+        stage.replace_prepared(existing.as_ref(), |path| file.create(path, None))?;
     }
     Ok(())
 }
@@ -496,20 +551,34 @@ impl<'a> Staging<'a> {
         if in_parent {
             return self.replace_from_parent(expected, prepare);
         }
-        let result = (|| {
-            prepare(&self.private)?;
-            with_parent_access(self.share, self.root, self.path, || {
-                guard_current(self.root, self.path, expected)?;
-                replace_materialized(&self.private, &self.target)
-            })
-        })();
+        self.prepare_private(&prepare)?;
+        self.replace_prepared(expected, prepare)
+    }
+
+    fn prepare_private(&self, prepare: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+        let result = prepare(&self.private);
+        if result.is_err() {
+            remove_stage(&self.private)?;
+        }
+        result
+    }
+
+    fn replace_prepared(
+        &self,
+        expected: Option<&Value>,
+        fallback: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let result = with_parent_access(self.share, self.root, self.path, || {
+            guard_current(self.root, self.path, expected)?;
+            replace_materialized(&self.private, &self.target)
+        });
         if let Err(ref error) = result
             && error
                 .downcast_ref::<io::Error>()
                 .is_some_and(|error| error.kind() == io::ErrorKind::CrossesDevices)
         {
             remove_stage(&self.private)?;
-            return self.replace_from_parent(expected, prepare);
+            return self.replace_from_parent(expected, fallback);
         }
         if result.is_err() {
             remove_stage(&self.private)?;
@@ -566,27 +635,55 @@ fn create_symlink(_staging: &Path, _target: &str) -> Result<()> {
     anyhow::bail!("symbolic links are not supported on this platform")
 }
 
-fn create_file(
-    path: &Path,
-    mode: Option<u16>,
-    write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+struct MaterializedFile {
+    source: PathBuf,
+    sha256: String,
+    size: u64,
+    permissions: Option<u16>,
+}
+
+impl MaterializedFile {
+    fn create(&self, path: &Path, batch: Option<&PayloadBatch>) -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(target_os = "linux")]
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut output = options.open(path)?;
+        self.fill(&mut output)?;
+        #[cfg(unix)]
+        if let Some(mode) = self.permissions {
+            use std::os::unix::fs::PermissionsExt as _;
+            output.set_permissions(fs::Permissions::from_mode(u32::from(mode)))?;
+        }
+        #[cfg(not(unix))]
+        let _ = self.permissions;
+        if let Some(batch) = batch {
+            batch.stage(&output)?;
+        } else {
+            output.sync_all()?;
+        }
+        Ok(())
     }
-    let mut output = options.open(path)?;
-    write(&mut output)?;
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        use std::os::unix::fs::PermissionsExt as _;
-        output.set_permissions(fs::Permissions::from_mode(u32::from(mode)))?;
+
+    fn fill(&self, output: &mut File) -> Result<()> {
+        let source = File::open(&self.source)?;
+        #[cfg(target_os = "linux")]
+        match rustix::fs::ioctl_ficlone(&*output, &source) {
+            Ok(()) => return copy_verified(&*output, &mut io::sink(), self.size, &self.sha256),
+            Err(
+                rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::XDEV
+                | rustix::io::Errno::INVAL
+                | rustix::io::Errno::NOTTY
+                | rustix::io::Errno::NOSYS,
+            ) => (),
+            Err(error) => return Err(error.into()),
+        }
+        copy_verified(source, output, self.size, &self.sha256)
     }
-    #[cfg(not(unix))]
-    let _ = mode;
-    output.sync_all()?;
-    Ok(())
 }

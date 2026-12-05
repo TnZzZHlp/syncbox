@@ -25,6 +25,7 @@ use crate::{
 
 mod atomic;
 mod causal;
+mod durability;
 mod locks;
 mod migration;
 #[cfg(any(unix, windows))]
@@ -40,6 +41,7 @@ pub(crate) use atomic::sync_parent_directory as flush_directory;
 #[cfg(unix)]
 pub(crate) use causal::ParentMode;
 pub(crate) use causal::{CausalStore, Installation, replace_materialized};
+pub(crate) use durability::PayloadBatch;
 
 pub(crate) const SMALL_STATE_MAX_BYTES: u64 = 1024 * 1024;
 pub(crate) const MANIFEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
