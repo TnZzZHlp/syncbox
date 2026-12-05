@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, fs::File, sync::Arc};
 
 use anyhow::{Result, anyhow, ensure};
 
@@ -6,17 +6,20 @@ use crate::{
     manifest::{
         LocalRoot, Manifest,
         causal::{LocalPaths, Resolution, State, Value, with_wire_spellings},
-        current_time_ms, scan_live_manifest_using,
+        current_time_ms, scan_dirty_paths_using, scan_live_manifest_using,
     },
     storage::{CausalStore, Installation},
     types::ShareId,
 };
 
-use crate::network::state::{ActiveShare, update_runtime};
+use crate::network::{
+    state::{ActiveShare, record_scan},
+    watch_scans::ScanScope,
+};
 
 use super::{
     access::restore_parent_modes,
-    content::{capture_scanned, copy_verified_indexed},
+    content::{DeferredObjects, capture_scanned, copy_verified_indexed},
     materialize::{
         arm_type_removals, changed_paths, flush_before_rebase, install, snapshot, type_change_gap,
         values_match,
@@ -94,19 +97,26 @@ fn recover_verified(
 pub(in crate::network) struct ScanOutcome {
     pub changes: usize,
     pub unchanged_files: Option<usize>,
+    pub full_scan: bool,
 }
 
-pub(super) fn scan(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<ScanOutcome> {
-    scan_with_snapshot(share, store, false).map(|(outcome, _)| outcome)
+pub(super) fn scan(
+    share: &Arc<ActiveShare>,
+    store: &mut CausalStore,
+    scope: &ScanScope,
+) -> Result<ScanOutcome> {
+    scan_with_snapshot(share, store, false, scope).map(|(outcome, _)| outcome)
 }
 
 fn scan_with_snapshot(
     share: &Arc<ActiveShare>,
     store: &mut CausalStore,
     compare_previous: bool,
+    scope: &ScanScope,
 ) -> Result<(ScanOutcome, Option<Manifest>)> {
     #[cfg(not(unix))]
     let _ = compare_previous;
+    let recovered = store.installing.is_some() || store.migration_pending;
     recover(share, store)?;
     if !store.ready {
         return Ok((ScanOutcome::default(), None));
@@ -115,16 +125,12 @@ fn scan_with_snapshot(
     let root = share.local_root()?;
     let projection = store.state.project(share.local_endpoint_id);
     let projected_paths = LocalPaths::new(&projection.manifest)?;
-    let actual = {
+    let mut deferred = DeferredObjects::default();
+    let (actual, full_scan) = {
         let mut hashes = super::scan_hashes(share)?;
         let mut buffer = vec![0; crate::network::HASH_BUFFER_BYTES];
-        scan_live_manifest_using(
-            &root,
-            share.share_id,
-            &share.local_endpoint_id,
-            current_time_ms(),
-            &mut hashes,
-            |path, input, size| {
+        let mut hash =
+            |path: &str, input: &mut File, size, deferred: Option<&mut DeferredObjects>| {
                 let previous = projected_paths
                     .find(path)
                     .and_then(|path| projection.manifest.entries.get(path))
@@ -141,11 +147,46 @@ fn scan_with_snapshot(
                 {
                     return Ok(hash.to_owned());
                 }
-                capture_scanned(share, input, size, previous, &mut buffer)
-            },
-        )?
+                capture_scanned(share, input, size, previous, &mut buffer, deferred)
+            };
+        let now = current_time_ms();
+        let dirty_scan = match scope {
+            ScanScope::Dirty(paths) if !recovered => {
+                match scan_dirty_paths_using(
+                    &root,
+                    projection.manifest.clone(),
+                    &share.local_endpoint_id,
+                    now,
+                    paths,
+                    &mut hashes,
+                    |path, input, size| hash(path, input, size, Some(&mut deferred)),
+                ) {
+                    Ok(actual) => Some(actual),
+                    Err(error) => {
+                        deferred = DeferredObjects::default();
+                        tracing::debug!(error = %format_args!("{error:#}"), "targeted scan needs a full scan");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        match dirty_scan {
+            Some(actual) => (actual, false),
+            None => (
+                scan_live_manifest_using(
+                    &root,
+                    share.share_id,
+                    &share.local_endpoint_id,
+                    now,
+                    &mut hashes,
+                    |path, input, size| hash(path, input, size, None),
+                )?,
+                true,
+            ),
+        }
     };
-    tracing::debug!(elapsed = ?started.elapsed(), compare_previous, "causal directory scanned");
+    tracing::debug!(elapsed = ?started.elapsed(), compare_previous, full_scan, "causal directory scanned");
     let actual_paths = LocalPaths::new(&actual)?;
     let mut changes = 0;
     for (path, dot) in &projection.visible {
@@ -160,7 +201,9 @@ fn scan_with_snapshot(
         if values_match(value.as_ref(), before.as_ref()) {
             continue;
         }
-        capture_object(share, &root, path, value.as_ref())?;
+        if !deferred.publish(share, value.as_ref())? {
+            capture_object(share, &root, path, value.as_ref())?;
+        }
         let wire_path = projected_paths.wire_path(path);
         store.state.change(
             store.writer,
@@ -185,19 +228,14 @@ fn scan_with_snapshot(
     } else {
         Some(actual)
     };
-    update_runtime(share, |status, now| {
-        status.last_scan_at_ms = Some(now);
-        status.scan_error = None;
-        if changes > 0 {
-            status.pending_updates = changes;
-        }
-    })?;
+    record_scan(share, changes)?;
     #[cfg(any(unix, windows))]
     super::persist_scan_hashes(share)?;
     Ok((
         ScanOutcome {
             changes,
             unchanged_files: (changes == 0).then_some(projection.manifest.entries.len()),
+            full_scan,
         },
         snapshot,
     ))
@@ -243,7 +281,7 @@ pub(super) fn merge(
     if store.ready && store.installing.is_none() && store.state.merge(remote)? == store.state {
         return Ok(false);
     }
-    let (_, snapshot) = scan_with_snapshot(share, store, true)?;
+    let (_, snapshot) = scan_with_snapshot(share, store, true, &ScanScope::Full)?;
     let merged = store.state.merge(remote)?;
     if store.ready && merged == store.state {
         return Ok(false);
@@ -297,7 +335,7 @@ pub(in crate::network) fn resolve(
     how: Resolution,
 ) -> Result<()> {
     let mut store = share.paths.load_causal(share.share_id)?;
-    scan(share, &mut store)?;
+    scan(share, &mut store, &ScanScope::Full)?;
     let projection = store.state.project(share.local_endpoint_id);
     ensure!(
         store

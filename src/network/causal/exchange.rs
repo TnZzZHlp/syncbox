@@ -19,6 +19,7 @@ use crate::network::{
     },
     scheduling::PeerSyncOutcome,
     state::{ActiveShare, update_runtime},
+    watch_scans::ScanScope,
     wire::{MAX_CONTROL_FRAME_BYTES, validate_wire_peers},
 };
 
@@ -155,8 +156,15 @@ async fn prepare_hello(
             Err(error) => return Err(error),
             Ok(()) if share.causal_object_checks.needs_repair(&store.state)? => false,
             Ok(()) => {
-                if store.ready && store.state == State::empty(share.share_id) {
-                    replica::scan(&share, &mut store)?;
+                if store.ready
+                    && store.state == State::empty(share.share_id)
+                    && !share
+                        .watch_scans
+                        .lock()
+                        .expect("watch scans lock poisoned")
+                        .has_baseline()
+                {
+                    replica::scan(&share, &mut store, &ScanScope::Full)?;
                 }
                 store.ready
             }

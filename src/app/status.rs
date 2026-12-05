@@ -20,7 +20,7 @@ pub const fn unsupported_symlink_count(_manifest: &Manifest) -> usize {
     0
 }
 
-pub const STATUS_HEARTBEAT_STALE_MS: u64 = 15_000;
+pub const STATUS_HEARTBEAT_STALE_MS: u64 = 90_000;
 
 #[derive(Clone, Serialize)]
 pub struct ShareStatus {

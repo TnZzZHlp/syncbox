@@ -6,8 +6,6 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-#[cfg(not(windows))]
-use anyhow::anyhow;
 use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
 use sha2::{Digest as _, Sha256};
@@ -28,8 +26,18 @@ use super::{
     LocalRoot, MAX_MANIFEST_ENTRIES,
     model::{DirectoryEntry, Manifest, ManifestEntry},
     path::relative_manifest_path,
-    scan_cache::ScanHashes,
+    scan_cache::{Entries, ScanHashes},
 };
+
+mod dirty;
+pub use dirty::scan_dirty_paths_using;
+
+pub(super) fn descendants<T>(entries: &BTreeMap<String, T>, path: &str) -> Vec<String> {
+    entries
+        .range(format!("{path}/")..format!("{path}0"))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
 
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
 
@@ -52,20 +60,16 @@ pub fn scan_live_manifest_using(
     endpoint: &EndpointId,
     now_ms: u64,
     hashes: &mut ScanHashes,
-    mut hash: impl FnMut(&str, &mut File, u64) -> Result<String>,
+    hash: impl FnMut(&str, &mut File, u64) -> Result<String>,
 ) -> Result<Manifest> {
     let source = LocalRoot::open(root)?;
-    #[cfg(windows)]
-    let cache_supported = windows::hash_cache_supported(&source);
-    let mut manifest = Manifest::empty(share, now_ms);
-    let version = HlcTimestamp {
-        wall_ms: 0,
-        counter: 0,
-        author: *endpoint.as_bytes(),
-    };
-    let mut cache_hits = 0;
-    let mut hash_updates = BTreeMap::new();
-    let mut hash_evictions = Vec::new();
+    let mut scan = Scanner::new(
+        Manifest::empty(share, now_ms),
+        endpoint,
+        &source,
+        hashes,
+        hash,
+    );
     for entry in WalkDir::new(root)
         .follow_root_links(false)
         .follow_links(false)
@@ -79,116 +83,217 @@ pub fn scan_live_manifest_using(
         if !file_type.is_dir() && !file_type.is_file() && !file_type.is_symlink() {
             continue;
         }
-        if manifest.entry_count() >= MAX_MANIFEST_ENTRIES {
-            bail!("local directory exceeds the maximum supported file count");
-        }
         let path = relative_manifest_path(root, entry.path())?;
         if file_type.is_symlink() {
-            #[cfg(windows)]
-            {
-                continue;
-            }
             #[cfg(not(windows))]
-            {
-                let target = fs::read_link(entry.path()).with_context(|| {
+            scan.symlink(
+                path,
+                &fs::read_link(entry.path()).with_context(|| {
                     format!("unable to read symlink {}", entry.path().display())
-                })?;
-                let target = target
-                    .to_str()
-                    .ok_or_else(|| anyhow!("local symlink target is not valid UTF-8"))?
-                    .to_owned();
-                validate_symlink_target(&target)?;
-                manifest
-                    .symlinks
-                    .insert(path, SymlinkEntry { target, version });
-                continue;
-            }
+                })?,
+            )?;
+            continue;
         }
         let metadata = entry
             .metadata()
             .with_context(|| format!("unable to inspect local path {}", entry.path().display()))?;
         if file_type.is_dir() {
-            manifest.directories.insert(
-                path,
-                DirectoryEntry {
-                    permissions: permissions_from_metadata(&metadata),
-                    version,
-                },
-            );
+            scan.directory(path, &metadata)?;
         } else {
-            #[cfg(not(windows))]
-            let stamp = cfg!(unix).then(|| ScanStamp::new(&metadata)).flatten();
-            #[cfg(windows)]
-            let stamp = cache_supported
-                .then(|| windows::read_stamp(&source, &path))
-                .flatten()
-                .filter(|stamp| stamp.matches_metadata(&metadata));
-            let cacheable = ScanHashes::cacheable_stamp(stamp, now_ms);
-            let cached = cacheable.and_then(|stamp| hashes.get(&path, stamp));
-            let (size, modified_at_ns, sha256, permissions) = if let Some(hash) = cached {
-                cache_hits += 1;
-                (
-                    metadata.len(),
-                    modified_at_ns(&metadata),
-                    hash.to_owned(),
-                    permissions_from_metadata(&metadata),
-                )
-            } else {
-                #[cfg(not(windows))]
-                let stamp_matches = |_: &File, metadata: &fs::Metadata| {
-                    stamp.is_none_or(|stamp| ScanStamp::new(metadata) == Some(stamp))
-                };
-                #[cfg(windows)]
-                let stamp_matches = |file: &File, metadata: &fs::Metadata| {
-                    stamp.is_none_or(|stamp| ScanStamp::read(file, metadata) == Some(stamp))
-                };
-                let result = hash_stable_file(
-                    entry.path(),
-                    &metadata,
-                    || {
-                        #[cfg(windows)]
-                        if stamp.is_some() {
-                            return source.open_stable_file(&path);
-                        }
-                        source.open_file(&path)
-                    },
-                    stamp_matches,
-                    |file| hash(&path, file, metadata.len()),
-                )?;
-                #[cfg(not(windows))]
-                if let Some(stamp) = stamp
-                    && ScanStamp::new(&fs::symlink_metadata(entry.path())?) != Some(stamp)
-                {
-                    bail!(
-                        "local file changed while it was being scanned: {}",
-                        entry.path().display()
-                    );
-                }
-                #[cfg(windows)]
-                let cacheable =
-                    cacheable.filter(|&stamp| windows::read_stamp(&source, &path) == Some(stamp));
-                if let Some(stamp) = cacheable {
-                    hash_updates.insert(path.clone(), (stamp, result.2.clone()));
-                } else if hashes.contains(&path) {
-                    hash_evictions.push(path.clone());
-                }
-                result
-            };
-            manifest.entries.insert(
-                path,
-                ManifestEntry {
-                    size,
-                    modified_at_ns,
-                    sha256,
-                    permissions,
-                    version,
+            scan.file(
+                &path,
+                entry.path(),
+                &metadata,
+                |stable| {
+                    #[cfg(windows)]
+                    if stable {
+                        return source.open_stable_file(&path);
+                    }
+                    let _ = stable;
+                    source.open_file(&path)
                 },
-            );
+                || fs::symlink_metadata(entry.path()),
+            )?;
         }
     }
-    manifest.validate(share)?;
-    hashes.update(cache_hits, hash_updates, hash_evictions, &manifest.entries);
-    Ok(manifest)
+    scan.manifest.validate(share)?;
+    scan.hashes.update(
+        scan.cache_hits,
+        scan.hash_updates,
+        scan.hash_evictions,
+        &scan.manifest.entries,
+    );
+    #[cfg(unix)]
+    scan.hashes.set_linked(scan.linked);
+    Ok(scan.manifest)
+}
+
+struct Scanner<'a, H> {
+    manifest: Manifest,
+    version: HlcTimestamp,
+    hashes: &'a mut ScanHashes,
+    hash: H,
+    cache_hits: usize,
+    hash_updates: Entries,
+    hash_evictions: Vec<String>,
+    #[cfg(unix)]
+    linked: std::collections::BTreeSet<String>,
+    #[cfg(windows)]
+    source: &'a LocalRoot,
+    #[cfg(windows)]
+    cache_supported: bool,
+}
+
+impl<'a, H: FnMut(&str, &mut File, u64) -> Result<String>> Scanner<'a, H> {
+    fn new(
+        manifest: Manifest,
+        endpoint: &EndpointId,
+        source: &'a LocalRoot,
+        hashes: &'a mut ScanHashes,
+        hash: H,
+    ) -> Self {
+        let _ = source;
+        Self {
+            manifest,
+            version: HlcTimestamp {
+                wall_ms: 0,
+                counter: 0,
+                author: *endpoint.as_bytes(),
+            },
+            hashes,
+            hash,
+            cache_hits: 0,
+            hash_updates: BTreeMap::new(),
+            hash_evictions: Vec::new(),
+            #[cfg(unix)]
+            linked: std::collections::BTreeSet::new(),
+            #[cfg(windows)]
+            source,
+            #[cfg(windows)]
+            cache_supported: windows::hash_cache_supported(source),
+        }
+    }
+
+    fn check_capacity(&self) -> Result<()> {
+        if self.manifest.entry_count() >= MAX_MANIFEST_ENTRIES {
+            bail!("local directory exceeds the maximum supported file count");
+        }
+        Ok(())
+    }
+
+    fn directory(&mut self, path: String, metadata: &fs::Metadata) -> Result<()> {
+        self.check_capacity()?;
+        self.manifest.directories.insert(
+            path,
+            DirectoryEntry {
+                permissions: permissions_from_metadata(metadata),
+                version: self.version,
+            },
+        );
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn symlink(&mut self, path: String, target: &Path) -> Result<()> {
+        self.check_capacity()?;
+        let target = target
+            .to_str()
+            .context("local symlink target is not valid UTF-8")?;
+        validate_symlink_target(target)?;
+        self.manifest.symlinks.insert(
+            path,
+            SymlinkEntry {
+                target: target.to_owned(),
+                version: self.version,
+            },
+        );
+        Ok(())
+    }
+
+    fn file(
+        &mut self,
+        path: &str,
+        disk: &Path,
+        metadata: &fs::Metadata,
+        open: impl Fn(bool) -> Result<File>,
+        restat: impl FnOnce() -> std::io::Result<fs::Metadata>,
+    ) -> Result<()> {
+        self.check_capacity()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if metadata.nlink() > 1 {
+                self.linked.insert(path.to_owned());
+            }
+        }
+        #[cfg(not(windows))]
+        let stamp = cfg!(unix).then(|| ScanStamp::new(metadata)).flatten();
+        #[cfg(windows)]
+        let stamp = self
+            .cache_supported
+            .then(|| windows::read_stamp(self.source, path))
+            .flatten()
+            .filter(|stamp| stamp.matches_metadata(metadata));
+        let cacheable = ScanHashes::cacheable_stamp(stamp, self.manifest.scanned_at_ms);
+        let cached = cacheable.and_then(|stamp| self.hashes.get(path, stamp));
+        let (size, modified_at_ns, sha256, permissions) = if let Some(hash) = cached {
+            self.cache_hits += 1;
+            (
+                metadata.len(),
+                modified_at_ns(metadata),
+                hash.to_owned(),
+                permissions_from_metadata(metadata),
+            )
+        } else {
+            #[cfg(not(windows))]
+            let stamp_matches = |_: &File, metadata: &fs::Metadata| {
+                stamp.is_none_or(|stamp| ScanStamp::new(metadata) == Some(stamp))
+            };
+            #[cfg(windows)]
+            let stamp_matches = |file: &File, metadata: &fs::Metadata| {
+                stamp.is_none_or(|stamp| ScanStamp::read(file, metadata) == Some(stamp))
+            };
+            let result = hash_stable_file(
+                disk,
+                metadata,
+                || open(stamp.is_some()),
+                stamp_matches,
+                |file| (self.hash)(path, file, metadata.len()),
+            )?;
+            #[cfg(not(windows))]
+            if let Some(stamp) = stamp
+                && ScanStamp::new(&restat()?) != Some(stamp)
+            {
+                bail!(
+                    "local file changed while it was being scanned: {}",
+                    disk.display()
+                );
+            }
+            #[cfg(windows)]
+            let cacheable = {
+                let _ = restat;
+                cacheable.filter(|&stamp| windows::read_stamp(self.source, path) == Some(stamp))
+            };
+            if let Some(stamp) = cacheable {
+                self.hash_updates
+                    .insert(path.to_owned(), (stamp, result.2.clone()));
+            } else if self.hashes.contains(path) {
+                self.hash_evictions.push(path.to_owned());
+            }
+            result
+        };
+        self.manifest.entries.insert(
+            path.to_owned(),
+            ManifestEntry {
+                size,
+                modified_at_ns,
+                sha256,
+                permissions,
+                version: self.version,
+            },
+        );
+        Ok(())
+    }
 }
 
 fn hash_stable_file(

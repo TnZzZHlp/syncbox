@@ -50,6 +50,7 @@ mod scheduling;
 mod state;
 mod transfer;
 mod transport;
+mod watch_scans;
 mod wire;
 mod workers;
 

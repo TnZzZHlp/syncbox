@@ -1,12 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{ManifestEntry, scan::ScanStamp};
+use super::{
+    ManifestEntry,
+    scan::{ScanStamp, descendants},
+};
 
 pub(super) type Entries = BTreeMap<String, (ScanStamp, String)>;
 
 #[derive(Default)]
 pub struct ScanHashes {
     entries: Entries,
+    #[cfg(unix)]
+    linked: BTreeSet<String>,
     #[cfg(any(unix, windows))]
     dirty: bool,
 }
@@ -57,6 +62,57 @@ impl ScanHashes {
         {
             self.dirty = true;
         }
+    }
+
+    pub(super) fn update_dirty(
+        &mut self,
+        updates: Entries,
+        mut evictions: Vec<String>,
+        files: &BTreeMap<String, ManifestEntry>,
+        scopes: &BTreeSet<String>,
+    ) {
+        for scope in scopes {
+            if !files.contains_key(scope) {
+                evictions.push(scope.clone());
+            }
+            evictions.extend(
+                descendants(&self.entries, scope)
+                    .into_iter()
+                    .filter(|path| !files.contains_key(path)),
+            );
+        }
+        for path in evictions {
+            if self.entries.remove(&path).is_some() {
+                #[cfg(any(unix, windows))]
+                {
+                    self.dirty = true;
+                }
+            }
+        }
+        for (name, value) in updates {
+            if files.contains_key(&name) {
+                self.entries.insert(name, value);
+                #[cfg(any(unix, windows))]
+                {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn set_linked(&mut self, paths: BTreeSet<String>) {
+        self.linked = paths;
+    }
+
+    #[cfg(unix)]
+    pub(super) fn touches_hard_link(&self, path: &str) -> bool {
+        self.linked.contains(path)
+            || self
+                .linked
+                .range(format!("{path}/")..format!("{path}0"))
+                .next()
+                .is_some()
     }
 
     pub(super) fn contains(&self, path: &str) -> bool {
@@ -146,6 +202,8 @@ mod persisted {
                     .into_iter()
                     .map(|(path, stamp, hash)| (path, (stamp, hash)))
                     .collect(),
+                #[cfg(unix)]
+                linked: std::collections::BTreeSet::new(),
                 dirty: false,
             })
         }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::network::watch_scans::scan_event_is_relevant;
 
 #[tokio::test(flavor = "current_thread")]
 async fn run_blocking_falls_back_without_panicking() {
@@ -37,6 +38,7 @@ async fn file_changes_wake_a_watched_share() {
         assert!(!share.watcher_active.load(Ordering::Acquire));
         return; // Systems without available inotify watches use the five-second fallback.
     }
+    assert!(scan_active_share(&share).await.unwrap());
     fs::write(root.join("changed.txt"), b"new content").unwrap();
     timeout(Duration::from_secs(3), async {
         while share.scan_deadline().is_none() {
@@ -46,6 +48,17 @@ async fn file_changes_wake_a_watched_share() {
     .await
     .unwrap();
     assert!(share.watcher_active.load(Ordering::Acquire));
+    timeout(Duration::from_secs(3), async {
+        while !scan_active_share(&share).await.unwrap() {
+            tokio::time::sleep_until(share.scan_deadline().unwrap().into()).await;
+        }
+    })
+    .await
+    .unwrap();
+    let manifest = share.paths.load_manifest(share_id).unwrap();
+    let entry = &manifest.entries["changed.txt"];
+    let object = share.paths.object_path(share_id, &entry.sha256).unwrap();
+    assert_eq!(fs::read(object).unwrap(), b"new content");
 }
 
 #[tokio::test(flavor = "multi_thread")]

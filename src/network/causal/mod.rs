@@ -10,7 +10,10 @@ use crate::{
     storage::CausalStore,
 };
 
-use super::state::{ActiveShare, update_runtime};
+use super::{
+    state::{ActiveShare, update_runtime},
+    watch_scans::ScanScope,
+};
 
 mod access;
 mod content;
@@ -55,16 +58,30 @@ fn persist_scan_hashes(share: &ActiveShare) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn scan_locked(share: &Arc<ActiveShare>) -> Result<usize> {
     let mut store = share.paths.load_causal(share.share_id)?;
     Ok(scan_loaded(share, &mut store)?.changes)
+}
+
+pub(super) fn scan_watched(share: &Arc<ActiveShare>, scope: &ScanScope) -> Result<bool> {
+    let mut store = share.paths.load_causal(share.share_id)?;
+    Ok(scan_share(share, &mut store, scope)?.full_scan)
 }
 
 pub(super) fn scan_loaded(
     share: &Arc<ActiveShare>,
     store: &mut CausalStore,
 ) -> Result<replica::ScanOutcome> {
-    let outcome = match replica::scan(share, store) {
+    scan_share(share, store, &ScanScope::Full)
+}
+
+fn scan_share(
+    share: &Arc<ActiveShare>,
+    store: &mut CausalStore,
+    scope: &ScanScope,
+) -> Result<replica::ScanOutcome> {
+    let outcome = match replica::scan(share, store, scope) {
         Ok(outcome) => outcome,
         Err(error) => {
             let Some(replica::MissingObjects(missing)) = error.downcast_ref() else {

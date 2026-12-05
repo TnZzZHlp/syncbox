@@ -1,26 +1,80 @@
 use super::*;
+use crate::network::watch_scans::{MAX_DIRTY_PATHS, ScanScope, WatchScans};
+use notify::{
+    Event, EventKind,
+    event::{Flag, ModifyKind, RenameMode},
+};
 
 #[test]
-fn scans_follow_events_with_a_bounded_full_scan_fallback() {
+fn scans_follow_events_without_postponing_the_full_scan() {
+    let mut scans = WatchScans::default();
     let now = Instant::now();
-    assert!(scan_due(None, now, true, None));
-    assert!(!scan_due(
-        Some(now),
-        now + Duration::from_secs(59),
-        true,
-        None
+    assert!(matches!(scans.take(now, true), Some(ScanScope::Full)));
+    scans.completed(now, true);
+    let root = Path::new("share");
+    let event = Ok(
+        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(root.join("from"))
+            .add_path(root.join("to")),
+    );
+    let event_time = now + FULL_SCAN_INTERVAL / 2;
+    assert!(scans.record(root, &event, event_time));
+    assert!(scans.take(event_time, true).is_none());
+    let deadline = scans.deadline().unwrap();
+    let Some(ScanScope::Dirty(paths)) = scans.take(deadline, true) else {
+        panic!("expected a targeted scan")
+    };
+    assert_eq!(paths, ["from".to_owned(), "to".to_owned()].into());
+    scans.completed(deadline, false);
+    let full = now + FULL_SCAN_INTERVAL;
+    assert!(scans.record(root, &event, full));
+    assert!(matches!(scans.take(full, true), Some(ScanScope::Full)));
+}
+
+#[test]
+fn inactive_watcher_uses_five_second_full_scans() {
+    let mut scans = WatchScans::default();
+    let now = Instant::now();
+    scans.completed(now, true);
+    assert!(scans.take(now + Duration::from_secs(4), false).is_none());
+    assert!(matches!(
+        scans.take(now + SYNC_INTERVAL, false),
+        Some(ScanScope::Full)
     ));
-    assert!(scan_due(Some(now), now + FULL_SCAN_INTERVAL, true, None));
-    let deadline = now + Duration::from_millis(120);
-    assert!(!scan_due(Some(now), now, true, Some(deadline)));
-    assert!(scan_due(Some(now), deadline, true, Some(deadline)));
-    assert!(!scan_due(
-        Some(now),
-        now + Duration::from_secs(4),
-        false,
-        None
+}
+
+#[test]
+fn unreliable_or_unbounded_event_paths_require_a_full_scan() {
+    let root = Path::new("share");
+    let now = Instant::now();
+    let unknown = Event::new(EventKind::Any);
+    for event in [
+        Ok(unknown.clone().add_path(root.to_owned())),
+        Ok(unknown
+            .clone()
+            .add_path(root.join("path"))
+            .set_flag(Flag::Rescan)),
+        Ok(unknown),
+        Err(notify::Error::generic("watch failed")),
+    ] {
+        let mut scans = WatchScans::default();
+        scans.completed(now, true);
+        assert!(scans.record(root, &event, now));
+        assert!(matches!(
+            scans.take(scans.deadline().unwrap(), true),
+            Some(ScanScope::Full)
+        ));
+    }
+    let mut scans = WatchScans::default();
+    scans.completed(now, true);
+    for index in 0..=MAX_DIRTY_PATHS {
+        let event = Ok(Event::new(EventKind::Any).add_path(root.join(index.to_string())));
+        assert!(scans.record(root, &event, now));
+    }
+    assert!(matches!(
+        scans.take(scans.deadline().unwrap(), true),
+        Some(ScanScope::Full)
     ));
-    assert!(scan_due(Some(now), now + SYNC_INTERVAL, false, None));
 }
 
 #[test]

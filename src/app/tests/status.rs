@@ -11,10 +11,20 @@ fn stale_runtime_status_is_reported_as_stopped() {
     let mut runtime = RuntimeStatus::stopped(0);
     runtime.process_id = std::process::id();
     runtime.state = RuntimeState::Running;
-    runtime.heartbeat_at_ms = 0;
+    runtime.heartbeat_at_ms = 1;
     app.paths()
         .save_runtime_status(result.share_id, &runtime)
         .unwrap();
+    let limit = runtime.heartbeat_at_ms + 90_000;
+    let fresh = app
+        .assess_runtime(result.share_id, Some(&runtime), limit)
+        .unwrap();
+    assert_eq!(fresh.runtime, RuntimeState::Running);
+    let stale = app
+        .assess_runtime(result.share_id, Some(&runtime), limit + 1)
+        .unwrap();
+    assert_eq!(stale.runtime, RuntimeState::Stopped);
+    assert!(stale.heartbeat_stale);
     let report = app.status(Some(&result.share_id.to_string())).unwrap();
     assert_eq!(report.shares[0].runtime, "stopped");
 }

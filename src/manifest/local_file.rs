@@ -53,6 +53,16 @@ impl LocalRoot {
         Ok(file)
     }
 
+    #[cfg(unix)]
+    pub(super) const fn scan_directory_handle(&self) -> &File {
+        &self.dir
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_scan_directory(path: &Path) -> Result<File> {
+        windows::open(path, true, false)
+    }
+
     #[cfg(windows)]
     pub(super) fn directory_handle(&self) -> Option<&File> {
         self.dirs.last()
@@ -125,7 +135,7 @@ mod windows {
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
-    fn open(path: &Path, directory: bool, deny_write: bool) -> Result<File> {
+    pub(super) fn open(path: &Path, directory: bool, deny_write: bool) -> Result<File> {
         let flags = FILE_FLAG_OPEN_REPARSE_POINT
             | if directory {
                 FILE_FLAG_BACKUP_SEMANTICS

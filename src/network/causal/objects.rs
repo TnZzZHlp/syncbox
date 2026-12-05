@@ -23,7 +23,7 @@ use super::content::copy_verified_indexed;
 #[cfg(unix)]
 use std::io::{Read as _, Seek as _};
 
-const AUDIT_INTERVAL: Duration = Duration::from_hours(6);
+const AUDIT_INTERVAL: Duration = Duration::from_hours(24);
 const AUDIT_DELAY: Duration = Duration::from_secs(30);
 const BATCH_INTERVAL: Duration = Duration::from_secs(1);
 const BATCH_OBJECTS: usize = 256;

@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     manifest::{Manifest, ScanHashes, current_time_ms},
-    runtime::RuntimeStatusCache,
+    runtime::{RuntimeStatusCache, StatusUpdate},
     storage::DataPaths,
     types::{RuntimeState, RuntimeStatus, ShareConfig, ShareId, SyncHealth},
 };
@@ -27,6 +27,7 @@ use super::{
     peer_connections::PeerConnections,
     scheduling::{PeerSchedule, SyncOutcome},
     transport::ConnectionPool,
+    watch_scans::WatchScans,
 };
 
 /// Error reported when a peer publishes symbolic links on a platform that cannot create them.
@@ -52,9 +53,8 @@ pub struct ActiveShare {
     pub(crate) network_generation: Arc<AtomicU64>,
     pub(crate) peer_schedule: Arc<Mutex<HashMap<EndpointId, PeerSchedule>>>,
     pub(crate) connections: Arc<ConnectionPool>,
-    pub(super) scan_deadline: Arc<std::sync::Mutex<Option<Instant>>>,
+    pub(super) watch_scans: Arc<std::sync::Mutex<WatchScans>>,
     pub(crate) watcher_active: Arc<AtomicBool>,
-    pub(crate) last_scan: Arc<Mutex<Option<Instant>>>,
     pub(crate) local_endpoint_id: EndpointId,
 }
 
@@ -66,10 +66,10 @@ pub(super) struct ShareRuntime {
 
 impl ActiveShare {
     pub(super) fn scan_deadline(&self) -> Option<Instant> {
-        *self
-            .scan_deadline
+        self.watch_scans
             .lock()
-            .expect("scan deadline lock poisoned")
+            .expect("watch scans lock poisoned")
+            .deadline()
     }
 
     pub(super) fn connected_peer_ids(&self) -> Result<BTreeSet<EndpointId>> {
@@ -185,18 +185,38 @@ pub fn update_runtime(
     share: &Arc<ActiveShare>,
     update: impl FnOnce(&mut RuntimeStatus, u64),
 ) -> Result<()> {
-    persist_runtime(share, false, None, update)
+    persist_runtime(share, StatusUpdate::State, None, update)
+}
+
+pub(super) fn record_scan(share: &ActiveShare, changes: usize) -> Result<()> {
+    let kind = if changes == 0 {
+        StatusUpdate::QuietScan
+    } else {
+        StatusUpdate::State
+    };
+    persist_runtime(share, kind, None, |status, now| {
+        status.last_scan_at_ms = Some(now);
+        status.scan_error = None;
+        if changes > 0 {
+            status.pending_updates = changes;
+        }
+    })
 }
 
 pub(super) fn record_peer_connection(share: &ActiveShare, connection: &Connection) -> Result<()> {
-    persist_runtime(share, false, Some(connection), |status, now_ms| {
-        status.last_connection_at_ms = Some(now_ms);
-    })
+    persist_runtime(
+        share,
+        StatusUpdate::State,
+        Some(connection),
+        |status, now_ms| {
+            status.last_connection_at_ms = Some(now_ms);
+        },
+    )
 }
 
 fn persist_runtime(
     share: &ActiveShare,
-    heartbeat: bool,
+    kind: StatusUpdate,
     connection: Option<&Connection>,
     update: impl FnOnce(&mut RuntimeStatus, u64),
 ) -> Result<()> {
@@ -212,13 +232,13 @@ fn persist_runtime(
         &share.paths,
         share.share_id,
         current_time_ms(),
-        heartbeat,
+        kind,
         |status, now_ms| {
             update(status, now_ms);
             if status.state == RuntimeState::Stopped {
                 peers.clear();
             }
-            status.peer_connections = peers.snapshots(heartbeat);
+            status.peer_connections = peers.snapshots(matches!(kind, StatusUpdate::Heartbeat));
             status.connected_peers = status.peer_connections.len();
         },
     );
@@ -248,7 +268,7 @@ pub fn set_runtime_error(share: &Arc<ActiveShare>, message: &str) -> Result<()> 
 }
 
 pub fn refresh_heartbeat(share: &Arc<ActiveShare>) -> Result<()> {
-    persist_runtime(share, true, None, |_, _| {})
+    persist_runtime(share, StatusUpdate::Heartbeat, None, |_, _| {})
 }
 
 pub fn set_stopped(share: &Arc<ActiveShare>) -> Result<()> {

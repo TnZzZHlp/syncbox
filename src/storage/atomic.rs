@@ -87,7 +87,25 @@ pub(super) fn atomic_write_json_bounded<T: Serialize>(
     private: bool,
     max_bytes: u64,
 ) -> Result<()> {
-    atomic_write_with(path, private, |file| {
+    write_json(path, value, private, max_bytes, Durability::Durable)
+}
+
+pub(super) fn atomic_write_ephemeral_json<T: Serialize>(
+    path: &Path,
+    value: &T,
+    max_bytes: u64,
+) -> Result<()> {
+    write_json(path, value, true, max_bytes, Durability::Ephemeral)
+}
+
+fn write_json<T: Serialize>(
+    path: &Path,
+    value: &T,
+    private: bool,
+    max_bytes: u64,
+    durability: Durability,
+) -> Result<()> {
+    write_with(path, private, durability, |file| {
         let mut writer = BoundedWriter {
             inner: BufWriter::with_capacity(64 * 1024, file),
             remaining: max_bytes,
@@ -135,10 +153,25 @@ pub(super) fn atomic_write_with<T>(
     private: bool,
     write: impl FnOnce(&mut File) -> Result<T>,
 ) -> Result<T> {
+    write_with(path, private, Durability::Durable, write)
+}
+
+#[derive(Clone, Copy)]
+enum Durability {
+    Durable,
+    Ephemeral,
+}
+
+fn write_with<T>(
+    path: &Path,
+    private: bool,
+    durability: Durability,
+    write: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("persistent state path has no parent"))?;
-    atomic_write_named(parent, path.file_name(), private, |file| {
+    write_named(parent, path.file_name(), private, durability, |file| {
         Ok((write(file)?, Some(path.to_owned())))
     })
 }
@@ -147,6 +180,16 @@ pub(super) fn atomic_write_named<T>(
     parent: &Path,
     name: Option<&std::ffi::OsStr>,
     private: bool,
+    write: impl FnOnce(&mut File) -> Result<(T, Option<std::path::PathBuf>)>,
+) -> Result<T> {
+    write_named(parent, name, private, Durability::Durable, write)
+}
+
+fn write_named<T>(
+    parent: &Path,
+    name: Option<&std::ffi::OsStr>,
+    private: bool,
+    durability: Durability,
     write: impl FnOnce(&mut File) -> Result<(T, Option<std::path::PathBuf>)>,
 ) -> Result<T> {
     create_secure_dir(parent)?;
@@ -161,7 +204,13 @@ pub(super) fn atomic_write_named<T>(
     ));
 
     let write_result = (|| -> Result<T> {
-        let mut file = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
             .create_new(true)
             .read(true)
             .write(true)
@@ -184,20 +233,28 @@ pub(super) fn atomic_write_named<T>(
             fs::remove_file(&temporary)?;
             return Ok(result);
         };
-        file.sync_all().with_context(|| {
-            format!(
-                "unable to flush temporary state file {}",
-                temporary.display()
-            )
-        })?;
+        if matches!(durability, Durability::Durable) {
+            file.sync_all().with_context(|| {
+                format!(
+                    "unable to flush temporary state file {}",
+                    temporary.display()
+                )
+            })?;
+        }
         drop(file);
-        atomic_replace(&temporary, &path).with_context(|| {
+        match durability {
+            Durability::Durable => atomic_replace(&temporary, &path),
+            Durability::Ephemeral => fs::rename(&temporary, &path),
+        }
+        .with_context(|| {
             format!(
                 "unable to atomically replace persistent state {}",
                 path.display()
             )
         })?;
-        sync_parent_directory(parent)?;
+        if matches!(durability, Durability::Durable) {
+            sync_parent_directory(parent)?;
+        }
         Ok(result)
     })();
 

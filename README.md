@@ -9,8 +9,8 @@ Syncbox is a Rust command-line application for synchronizing multiple independen
 - Binary, versioned `syncbox1:` ShareTickets with strict validation and checksums.
 - Persistent application state in the operating system data directory, never in the shared directory.
 - Runtime status with heartbeat, lock, PID, and stale-process detection.
-- Local changes trigger a scan via filesystem notifications; a full scan still runs every 60 seconds
-  to catch missed events. If watching fails, Syncbox falls back to scanning every 5 seconds.
+- Filesystem notifications trigger scans of changed paths. A full scan runs hourly to catch missed
+  events. If watching fails, Syncbox falls back to scanning every 5 seconds.
 - Unfiltered QUIC candidates through Iroh N0 discovery, with port mapping, automatic direct-path
   selection, and N0 relay fallback. Connections are reused across synchronization rounds and shares;
   each stream authenticates its share independently. Iroh prefers direct paths over relay paths and
@@ -103,10 +103,10 @@ and does not contact peers. The `connected`, `transport`, and `remote_addr` JSON
 latest authenticated inbound or outbound connection observations from `syncbox run`. `remote_addr`
 is the selected path's IP address and port for `ipv4` or `ipv6`, or the relay URL origin for `relay`
 (not the peer's IP). It is `null` for `pending` (no selected path) or `other`. Path changes and
-disconnects are picked up on runtime updates, including the two-second heartbeat. When the runtime
+disconnects are picked up on runtime updates, including the 30-second heartbeat. When the runtime
 is stopped or its heartbeat is stale, the connected count is zero and known peers show
 `connected: false` with `null` transport and address. Each connected peer's download speed averages
-file payload received on this share over the latest heartbeat interval (normally two seconds).
+file payload received on this share over the latest heartbeat interval (normally 30 seconds).
 In JSON, `download_bytes_per_second` is zero for an idle peer and `null` when unavailable.
 Only currently authenticated and connected peers are advertised. An introduction does not update
 `last_seen`, and the local runtime drops peers it has not seen for more than 30 days. An expired peer

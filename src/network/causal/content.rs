@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, Read, Seek as _, Write},
 };
@@ -6,7 +7,7 @@ use std::{
 use anyhow::{Result, ensure};
 use sha2::{Digest as _, Sha256};
 
-use crate::{chunk_hashes::IndexBuilder, network::state::ActiveShare};
+use crate::{chunk_hashes::IndexBuilder, manifest::causal::Value, network::state::ActiveShare};
 
 #[cfg(unix)]
 use crate::types::FileStamp;
@@ -15,25 +16,72 @@ mod pipeline;
 
 use pipeline::copy_pipelined;
 
+#[derive(Default)]
+pub(super) struct DeferredObjects {
+    bytes: usize,
+    objects: BTreeMap<String, Vec<u8>>,
+}
+
+impl DeferredObjects {
+    fn capture(&mut self, hash: &str, data: &[u8]) -> bool {
+        if self.objects.contains_key(hash) {
+            return true;
+        }
+        if self.objects.len() >= 512
+            || self.bytes + data.len() > 4 * crate::network::HASH_BUFFER_BYTES
+        {
+            return false;
+        }
+        self.bytes += data.len();
+        self.objects.insert(hash.to_owned(), data.to_vec());
+        true
+    }
+
+    pub(super) fn publish(&mut self, share: &ActiveShare, value: Option<&Value>) -> Result<bool> {
+        if let Some(Value::File { sha256, size, .. }) = value
+            && let Some(data) = self.objects.remove(sha256)
+        {
+            ensure!(data.len() as u64 == *size, ContentMismatch);
+            publish_small_object(share, sha256, &data)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+fn publish_small_object(share: &ActiveShare, hash: &str, data: &[u8]) -> Result<()> {
+    if !share
+        .causal_object_checks
+        .has(share, hash, data.len() as u64)?
+    {
+        share
+            .causal_object_checks
+            .write_verified(share, hash, |output| Ok(output.write_all(data)?))?;
+        share
+            .causal_objects_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    Ok(())
+}
+
 pub(super) fn capture_scanned(
     share: &ActiveShare,
     input: &mut File,
     size: u64,
     previous: Option<&str>,
     buffer: &mut [u8],
+    deferred: Option<&mut DeferredObjects>,
 ) -> Result<String> {
     if size <= buffer.len() as u64 {
         let data = &mut buffer[..usize::try_from(size)?];
         read_exact(input, data)?;
         ensure!(input.read(&mut [0])? == 0, ContentMismatch);
         let hash = hex::encode(Sha256::digest(&*data));
-        if previous != Some(hash.as_str()) && !share.causal_object_checks.has(share, &hash, size)? {
-            share
-                .causal_object_checks
-                .write_verified(share, &hash, |output| Ok(output.write_all(data)?))?;
-            share
-                .causal_objects_dirty
-                .store(true, std::sync::atomic::Ordering::Release);
+        if previous != Some(hash.as_str())
+            && !deferred.is_some_and(|objects| objects.capture(&hash, data))
+        {
+            publish_small_object(share, &hash, data)?;
         }
         return Ok(hash);
     }

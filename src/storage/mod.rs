@@ -32,8 +32,8 @@ mod migration;
 mod scan_cache;
 
 use atomic::{
-    atomic_write, atomic_write_json, atomic_write_json_bounded, create_secure_dir, read_bounded,
-    read_json, sync_parent_directory,
+    atomic_write, atomic_write_ephemeral_json, atomic_write_json, atomic_write_json_bounded,
+    create_secure_dir, read_bounded, read_json, sync_parent_directory,
 };
 use locks::{acquire_lock, create_lock_file, try_acquire_lock};
 
@@ -215,7 +215,11 @@ impl DataPaths {
                 causal::PROJECTION_MAX_BYTES,
             )?;
             atomic_write_json(&staging.join("known_peers.json"), peers, false)?;
-            atomic_write_json(&staging.join("runtime-status.json"), runtime, false)?;
+            atomic_write_ephemeral_json(
+                &staging.join("runtime-status.json"),
+                runtime,
+                SMALL_STATE_MAX_BYTES,
+            )?;
             causal::prepare(&staging, share_id, config.initial_sync_complete)?;
             fs::rename(&staging, &target).with_context(|| {
                 format!(
@@ -506,7 +510,11 @@ impl DataPaths {
 
     pub fn save_runtime_status(&self, share_id: ShareId, status: &RuntimeStatus) -> Result<()> {
         status.validate()?;
-        atomic_write_json(&self.share_runtime_status(share_id), status, false)
+        atomic_write_ephemeral_json(
+            &self.share_runtime_status(share_id),
+            status,
+            SMALL_STATE_MAX_BYTES,
+        )
     }
 
     pub fn read_file_bounded(&self, path: &Path, max_bytes: u64) -> Result<Vec<u8>> {

@@ -10,28 +10,11 @@ use rand::RngExt as _;
 use super::registry::InitialSyncStatus;
 
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(5);
-pub const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+pub const FULL_SCAN_INTERVAL: Duration = Duration::from_hours(1);
 pub const IDLE_PEER_INTERVAL: Duration = Duration::from_secs(30);
 pub const MAX_CONCURRENT_PEERS: usize = 16;
 
 pub(super) const SCAN_QUIET_PERIOD: Duration = Duration::from_millis(120);
-
-pub fn scan_due(
-    last_scan: Option<Instant>,
-    now: Instant,
-    watching: bool,
-    deadline: Option<Instant>,
-) -> bool {
-    if let Some(deadline) = deadline {
-        return now >= deadline;
-    }
-    let interval = if watching {
-        FULL_SCAN_INTERVAL
-    } else {
-        SYNC_INTERVAL
-    };
-    last_scan.is_none_or(|last| now.saturating_duration_since(last) >= interval)
-}
 
 #[derive(Default)]
 pub struct PeerSchedule {
