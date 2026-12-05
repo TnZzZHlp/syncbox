@@ -1,7 +1,3 @@
-use std::io::Read;
-
-use anyhow::{Result, ensure};
-
 pub const CHUNK_BYTES: u32 = 256 * 1024;
 pub const MAX_INDEX_BYTES: usize = 512 * 1024;
 const MIN_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -11,24 +7,6 @@ pub fn index_len(size: u64) -> Option<usize> {
     let count = size.div_ceil(u64::from(CHUNK_BYTES));
     (size >= MIN_FILE_BYTES && count <= (MAX_INDEX_BYTES / DIGEST_BYTES) as u64)
         .then(|| usize::try_from(count).expect("bounded chunk count") * DIGEST_BYTES)
-}
-
-pub fn read_index(mut input: impl Read, size: u64) -> Result<Vec<u8>> {
-    let mut index = IndexBuilder::new(size).expect("indexable file size");
-    let mut buffer = vec![0; CHUNK_BYTES as usize];
-    let mut remaining = size;
-    while remaining != 0 {
-        let count = usize::try_from(remaining.min(u64::from(CHUNK_BYTES)))?;
-        input.read_exact(&mut buffer[..count])?;
-        index.update(&buffer[..count]);
-        remaining -= count as u64;
-    }
-    let mut extra = [0];
-    ensure!(
-        input.read(&mut extra)? == 0,
-        "chunk source grew while indexing"
-    );
-    Ok(index.finish())
 }
 
 pub struct IndexBuilder {

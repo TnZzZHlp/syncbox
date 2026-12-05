@@ -77,7 +77,6 @@ struct Actor {
     payloads: Option<PayloadBatch>,
     #[cfg(target_os = "linux")]
     pending: Vec<(ObjectId, VerifiedPartial)>,
-    buffer: Vec<u8>,
 }
 
 pub(super) async fn run(
@@ -100,7 +99,6 @@ pub(super) async fn run(
         payloads,
         #[cfg(target_os = "linux")]
         pending: Vec::new(),
-        buffer: Vec::new(),
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -701,7 +699,7 @@ impl Actor {
         let ObjectState::Downloading(staged) = &mut task.state else {
             return false;
         };
-        if let Err(error) = staged.write(assignment.key, &data, &mut self.buffer) {
+        if let Err(error) = staged.write(assignment.key, &data) {
             task.state = ObjectState::Failed(format!("{error:#}").into());
             self.remove_work(id);
             return true;

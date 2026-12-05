@@ -1,18 +1,27 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use iroh::Endpoint;
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::warn;
 
 use crate::network::{registry::ShareRegistry, state::ActiveShare};
-use crate::{manifest::causal::State, types::FileStamp};
+use crate::{
+    chunk_hashes::index_len,
+    manifest::{LocalRoot, causal::State},
+    types::FileStamp,
+};
+
+use super::content::copy_verified_indexed;
+
+#[cfg(unix)]
+use std::io::{Read as _, Seek as _};
 
 const AUDIT_INTERVAL: Duration = Duration::from_hours(6);
 const AUDIT_DELAY: Duration = Duration::from_secs(30);
@@ -65,6 +74,72 @@ impl ObjectChecks {
         size: u64,
     ) -> Result<bool> {
         self.check(share, hash, size, true)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn verified_stamp(
+        &self,
+        hash: &str,
+        size: u64,
+        file: &File,
+    ) -> Result<Option<FileStamp>> {
+        let stamp = FileStamp::new(&file.metadata()?);
+        let status = self.lock()?;
+        let verified =
+            stamp.filter(|stamp| stamp.size == size && status.verified.get(hash) == Some(stamp));
+        drop(status);
+        Ok(verified)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn matches_verified(
+        &self,
+        share: &ActiveShare,
+        hash: &str,
+        size: u64,
+        input: &mut File,
+    ) -> Result<Option<bool>> {
+        if !self.lock()?.verified.contains_key(hash) {
+            return Ok(None);
+        }
+        let root = share.paths.object_root(share.share_id);
+        let Ok(mut source) = LocalRoot::open(&root).and_then(|root| root.open_file(hash)) else {
+            return Ok(None);
+        };
+        let Some(stamp) = self.verified_stamp(hash, size, &source)? else {
+            return Ok(None);
+        };
+        let equal = same_contents(input, &mut source, size)?;
+        input.rewind()?;
+        Ok((FileStamp::new(&source.metadata()?) == Some(stamp)).then_some(equal))
+    }
+
+    pub(in crate::network) fn chunk_index(
+        &self,
+        share: &ActiveShare,
+        hash: &str,
+        size: u64,
+    ) -> Result<Vec<u8>> {
+        index_len(size).context("object size is not indexable")?;
+        crate::types::ShareId::parse(hash)?;
+        if let Some(index) = share.paths.load_object_index(share.share_id, hash, size) {
+            return Ok(index);
+        }
+        let source = LocalRoot::open(&share.paths.object_root(share.share_id))?.open_file(hash)?;
+        let before = FileStamp::new(&source.metadata()?).context("invalid content object")?;
+        ensure!(before.size == size, "invalid content object size");
+        let index = copy_verified_indexed(&source, &mut io::sink(), size, hash)?
+            .context("missing content chunk index")?;
+        ensure!(
+            FileStamp::new(&source.metadata()?) == Some(before),
+            "content object changed while indexing"
+        );
+        #[cfg(unix)]
+        self.record(hash, true, Some(before))?;
+        #[cfg(not(unix))]
+        let _ = self;
+        share.paths.save_object_index(share.share_id, hash, &index);
+        Ok(index)
     }
 
     fn check(&self, share: &ActiveShare, hash: &str, size: u64, force: bool) -> Result<bool> {
@@ -164,6 +239,30 @@ impl ObjectChecks {
         drop(status);
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn same_contents(input: &mut File, source: &mut File, size: u64) -> io::Result<bool> {
+    const BUFFER_SIZE: usize = crate::network::HASH_BUFFER_BYTES;
+    let mut buffers = vec![0; 2 * BUFFER_SIZE];
+    let (left, right) = buffers.split_at_mut(BUFFER_SIZE);
+    let mut remaining = size;
+    while remaining != 0 {
+        let count =
+            usize::try_from(remaining.min(BUFFER_SIZE as u64)).expect("bounded comparison size");
+        match input
+            .read_exact(&mut left[..count])
+            .and_then(|()| source.read_exact(&mut right[..count]))
+        {
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+            result => result?,
+        }
+        if left[..count] != right[..count] {
+            return Ok(false);
+        }
+        remaining -= count as u64;
+    }
+    Ok(input.read(&mut [0])? == 0)
 }
 
 fn stamp(share: &ActiveShare, hash: &str) -> Result<Option<FileStamp>> {

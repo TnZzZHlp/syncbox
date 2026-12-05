@@ -231,7 +231,7 @@ impl DataPaths {
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn prepare_object_batch(&self, share: ShareId) -> Result<()> {
         let root = self.object_root(share);
         let existed = match fs::symlink_metadata(&root) {
@@ -249,7 +249,7 @@ impl DataPaths {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn promote_object(&self, share: ShareId, hash: &str, partial: &Path) -> Result<()> {
         ensure!(
             partial.parent() == Some(self.share_tmp_dir(share).as_path()),

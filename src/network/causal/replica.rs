@@ -97,13 +97,16 @@ pub(in crate::network) struct ScanOutcome {
 }
 
 pub(super) fn scan(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<ScanOutcome> {
-    scan_with_snapshot(share, store).map(|(outcome, _)| outcome)
+    scan_with_snapshot(share, store, false).map(|(outcome, _)| outcome)
 }
 
 fn scan_with_snapshot(
     share: &Arc<ActiveShare>,
     store: &mut CausalStore,
+    compare_previous: bool,
 ) -> Result<(ScanOutcome, Option<Manifest>)> {
+    #[cfg(not(unix))]
+    let _ = compare_previous;
     recover(share, store)?;
     if !store.ready {
         return Ok((ScanOutcome::default(), None));
@@ -125,7 +128,19 @@ fn scan_with_snapshot(
                 let previous = projected_paths
                     .find(path)
                     .and_then(|path| projection.manifest.entries.get(path))
+                    .filter(|entry| entry.size == size)
                     .map(|entry| entry.sha256.as_str());
+                #[cfg(unix)]
+                if compare_previous
+                    && size > buffer.len() as u64
+                    && let Some(hash) = previous
+                    && share
+                        .causal_object_checks
+                        .matches_verified(share, hash, size, input)?
+                        == Some(true)
+                {
+                    return Ok(hash.to_owned());
+                }
                 capture_scanned(share, input, size, previous, &mut buffer)
             },
         )?
@@ -227,7 +242,7 @@ pub(super) fn merge(
     if store.ready && store.installing.is_none() && store.state.merge(remote)? == store.state {
         return Ok(false);
     }
-    let (_, snapshot) = scan_with_snapshot(share, store)?;
+    let (_, snapshot) = scan_with_snapshot(share, store, true)?;
     let merged = store.state.merge(remote)?;
     if store.ready && merged == store.state {
         return Ok(false);

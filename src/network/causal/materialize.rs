@@ -10,7 +10,7 @@ use anyhow::{Result, ensure};
 
 use crate::{
     manifest::{
-        Manifest,
+        LocalRoot, Manifest,
         causal::{LocalPaths, Value},
     },
     network::{
@@ -23,6 +23,11 @@ use crate::{
 };
 
 use super::{access::with_parent_access, content::copy_verified, read_causal_tree};
+
+#[cfg(unix)]
+use super::content::try_reflink;
+#[cfg(unix)]
+use {crate::types::FileStamp, std::io::Read as _};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -155,7 +160,7 @@ fn install_files(
                 size,
             } => {
                 let file = MaterializedFile {
-                    source: share.paths.object_path(share.share_id, &sha256)?,
+                    share,
                     sha256,
                     size,
                     permissions,
@@ -194,7 +199,7 @@ fn install_files(
 
 fn publish_files(
     batch: &PayloadBatch,
-    prepared: &mut Vec<(Staging<'_>, Option<Value>, MaterializedFile)>,
+    prepared: &mut Vec<(Staging<'_>, Option<Value>, MaterializedFile<'_>)>,
 ) -> Result<()> {
     batch.flush()?;
     for (stage, existing, file) in prepared.drain(..) {
@@ -318,7 +323,7 @@ fn guard_current(
         ) if metadata.is_file() => {
             let cached = cached_current_file(share, path, &metadata, sha256)?;
             disk_mode_matches(&metadata, *permissions)
-                && verified_current_file(&target, &metadata, *size, sha256, cached)?
+                && verified_current_file(share, &target, &metadata, *size, sha256, cached)?
         }
         (Some(Value::Directory { permissions }), Some(metadata)) if metadata.is_dir() => {
             disk_mode_matches(&metadata, *permissions)
@@ -356,23 +361,45 @@ const fn cached_current_file(
 }
 
 fn verified_current_file(
+    share: &ActiveShare,
     path: &Path,
     expected: &fs::Metadata,
     size: u64,
     hash: &str,
     cached: bool,
 ) -> Result<bool> {
-    let file = File::open(path)?;
-    if !same_file_snapshot(expected, &file.metadata()?)
-        || expected.len() != size
-        || !cached && copy_verified(&file, &mut io::sink(), size, hash).is_err()
-    {
+    #[cfg(not(unix))]
+    let _ = share;
+    let mut file = File::open(path)?;
+    if !same_file_snapshot(expected, &file.metadata()?) || expected.len() != size {
+        return Ok(false);
+    }
+    if !cached && !verify_current_bytes(share, &mut file, size, hash)? {
         return Ok(false);
     }
     let current = fs::symlink_metadata(path)?;
     Ok(same_file_snapshot(expected, &file.metadata()?)
         && same_file_snapshot(expected, &current)
         && same_named_file(path, &file)?)
+}
+
+fn verify_current_bytes(
+    share: &ActiveShare,
+    input: &mut File,
+    size: u64,
+    hash: &str,
+) -> Result<bool> {
+    #[cfg(unix)]
+    if size > crate::network::HASH_BUFFER_BYTES as u64
+        && let Some(equal) = share
+            .causal_object_checks
+            .matches_verified(share, hash, size, input)?
+    {
+        return Ok(equal);
+    }
+    #[cfg(not(unix))]
+    let _ = share;
+    Ok(copy_verified(input, &mut io::sink(), size, hash).is_ok())
 }
 
 fn same_file_snapshot(before: &fs::Metadata, after: &fs::Metadata) -> bool {
@@ -667,19 +694,17 @@ fn create_symlink(_staging: &Path, _target: &str) -> Result<()> {
     anyhow::bail!("symbolic links are not supported on this platform")
 }
 
-struct MaterializedFile {
-    source: PathBuf,
+struct MaterializedFile<'a> {
+    share: &'a ActiveShare,
     sha256: String,
     size: u64,
     permissions: Option<u16>,
 }
 
-impl MaterializedFile {
+impl MaterializedFile<'_> {
     fn create(&self, path: &Path, batch: Option<&PayloadBatch>) -> Result<()> {
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
-        #[cfg(target_os = "linux")]
-        options.read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -703,18 +728,26 @@ impl MaterializedFile {
     }
 
     fn fill(&self, output: &mut File) -> Result<()> {
-        let source = File::open(&self.source)?;
-        #[cfg(target_os = "linux")]
-        match rustix::fs::ioctl_ficlone(&*output, &source) {
-            Ok(()) => return copy_verified(&*output, &mut io::sink(), self.size, &self.sha256),
-            Err(
-                rustix::io::Errno::OPNOTSUPP
-                | rustix::io::Errno::XDEV
-                | rustix::io::Errno::INVAL
-                | rustix::io::Errno::NOTTY
-                | rustix::io::Errno::NOSYS,
-            ) => (),
-            Err(error) => return Err(error.into()),
+        let root = self.share.paths.object_root(self.share.share_id);
+        let source = LocalRoot::open(&root)?.open_file(&self.sha256)?;
+        #[cfg(unix)]
+        if let Some(stamp) =
+            self.share
+                .causal_object_checks
+                .verified_stamp(&self.sha256, self.size, &source)?
+        {
+            if !try_reflink(&source, output) {
+                ensure!(
+                    io::copy(&mut (&source).take(self.size), output)? == self.size,
+                    "content object was truncated during materialization"
+                );
+            }
+            ensure!(
+                FileStamp::new(&source.metadata()?) == Some(stamp)
+                    && output.metadata()?.len() == self.size,
+                "content object changed during materialization"
+            );
+            return Ok(());
         }
         copy_verified(source, output, self.size, &self.sha256)
     }

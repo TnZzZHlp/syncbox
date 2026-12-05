@@ -7,9 +7,9 @@ use std::{
 use anyhow::{Result, ensure};
 
 use crate::{
-    chunk_hashes::{CHUNK_BYTES, read_index},
+    chunk_hashes::CHUNK_BYTES,
     manifest::LocalRoot,
-    network::state::ActiveShare,
+    network::{causal::try_reflink, state::ActiveShare},
 };
 
 pub(in crate::network) struct DeltaPlan {
@@ -29,15 +29,9 @@ impl DeltaPlan {
     ) -> Option<Self> {
         let root = share.paths.object_root(share.share_id);
         let index = share
-            .paths
-            .load_object_index(share.share_id, hash, size)
-            .or_else(|| {
-                let source = LocalRoot::open(&root).ok()?.open_file(hash).ok()?;
-                if source.metadata().ok()?.len() != size {
-                    return None;
-                }
-                read_index(source, size).ok()
-            })?;
+            .causal_object_checks
+            .chunk_index(share, hash, size)
+            .ok()?;
         let missing = missing_offsets(&index, size, target, target_size);
         (missing.len() < target.len() / blake3::OUT_LEN).then(|| Self {
             root,
@@ -74,10 +68,7 @@ fn missing_offsets(base: &[u8], base_size: u64, target: &[u8], target_size: u64)
 }
 
 fn seed(source: &mut File, output: &mut File, target_size: u64, missing: &[u64]) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    if source.metadata()?.len() == target_size
-        && rustix::fs::ioctl_ficlone(&*output, &*source).is_ok()
-    {
+    if source.metadata()?.len() == target_size && try_reflink(source, output) {
         return Ok(());
     }
     output.set_len(target_size)?;

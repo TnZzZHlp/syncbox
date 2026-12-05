@@ -163,6 +163,7 @@ pub(super) fn atomic_write_named<T>(
     let write_result = (|| -> Result<T> {
         let mut file = OpenOptions::new()
             .create_new(true)
+            .read(true)
             .write(true)
             .open(&temporary)
             .with_context(|| {

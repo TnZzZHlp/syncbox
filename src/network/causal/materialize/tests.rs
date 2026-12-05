@@ -27,6 +27,10 @@ fn corrupt_payload_leaves_the_entire_prepared_batch_unpublished() {
         .unwrap();
     let bad_hash = hex::encode(Sha256::digest(b"evil"));
     share
+        .causal_object_checks
+        .write_verified(&share, &bad_hash, |file| Ok(file.write_all(b"evil")?))
+        .unwrap();
+    share
         .paths
         .write_object(id, &bad_hash, |file| Ok(file.write_all(data)?))
         .unwrap();

@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read as _, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -9,11 +9,15 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 #[cfg(target_os = "linux")]
-use crate::{network::transfer::check_partial, storage::PayloadBatch, types::FileStamp};
+use crate::storage::PayloadBatch;
+#[cfg(unix)]
+use crate::{
+    network::transfer::{check_partial, discard_mismatched_partial},
+    types::FileStamp,
+};
 
 use super::{
     super::{
-        HASH_BUFFER_BYTES,
         state::ActiveShare,
         transfer::{copy_partial, ensure_partial_file, partial_path, partial_size},
         wire::{TransferFile, validate_transfer_file_shapes},
@@ -47,7 +51,7 @@ pub(super) enum InstallOutcome {
     Pending(VerifiedPartial),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) struct VerifiedPartial {
     file: TransferFile,
     path: PathBuf,
@@ -56,7 +60,7 @@ pub(super) struct VerifiedPartial {
     _delta: Option<DeltaScratch>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl VerifiedPartial {
     fn promote(&self, share: &ActiveShare) -> Result<()> {
         ensure!(
@@ -181,7 +185,7 @@ impl StagedFile {
         self.remaining
     }
 
-    pub(super) fn write(&mut self, key: ChunkKey, data: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
+    pub(super) fn write(&mut self, key: ChunkKey, data: &[u8]) -> Result<()> {
         ensure!(
             data.len() == key.length as usize
                 && ChunkKey::at(key.object, &self.file, key.offset) == Some(key),
@@ -201,7 +205,7 @@ impl StagedFile {
                 .next_back()
                 .is_some_and(|(_, &end)| end >= key.end())
         {
-            return self.extend_prefix(buffer);
+            return self.extend_prefix();
         }
         if key.offset == self.prefix {
             self.output
@@ -213,49 +217,51 @@ impl StagedFile {
             self.write_ahead(key, data)?;
         }
         self.remaining -= u64::from(key.length);
-        self.extend_prefix(buffer)
+        self.extend_prefix()
     }
 
-    pub(super) fn prepare(mut self, share: &ActiveShare, batch: bool) -> Result<InstallOutcome> {
+    pub(super) fn prepare(self, share: &ActiveShare, batch: bool) -> Result<InstallOutcome> {
         ensure!(self.complete(), "transfer completed with missing chunks");
         #[cfg(target_os = "linux")]
-        if self.delta.is_some() && !batch {
-            let partial = self.verify_fresh(true)?;
-            share.paths.prepare_object_batch(share.share_id)?;
-            partial.promote(share)?;
-            share.paths.flush_objects(share.share_id)?;
-            return Ok(InstallOutcome::Installed);
-        }
-        #[cfg(target_os = "linux")]
         if batch && self.file.offset == 0 {
-            return self.verify_fresh(false).map(InstallOutcome::Pending);
+            return self.verify(false).map(InstallOutcome::Pending);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = batch;
-        drop(self.output.take());
-        install_partial(share, &self.file, &self.partial)?;
+        #[cfg(unix)]
+        {
+            let partial = self.verify(true)?;
+            share.paths.prepare_object_batch(share.share_id)?;
+            partial.promote(share)?;
+            share.paths.flush_objects(share.share_id)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut staged = self;
+            drop(staged.output.take());
+            install_partial(share, &staged.file, &staged.partial)?;
+        }
         Ok(InstallOutcome::Installed)
     }
 
-    #[cfg(target_os = "linux")]
-    fn verify_fresh(mut self, sync: bool) -> Result<VerifiedPartial> {
+    #[cfg(unix)]
+    fn verify(mut self, sync: bool) -> Result<VerifiedPartial> {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let mut input = self.output.take().expect("staging output is open");
         let mut metadata = input.metadata()?;
-        if metadata.permissions().mode() & 0o7777 != 0o600 {
-            input.set_permissions(fs::Permissions::from_mode(0o600))?;
-            metadata = input.metadata()?;
-        }
         ensure!(
             metadata.nlink() == 1,
             "transfer partial has additional links"
         );
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            input.set_permissions(fs::Permissions::from_mode(0o600))?;
+            metadata = input.metadata()?;
+        }
         let before = FileStamp::new(&metadata).context("invalid transfer partial")?;
-        ensure!(
-            before.size == self.file.size,
-            "transfer partial has an invalid size"
-        );
+        if before.size != self.file.size {
+            return Err(discard_mismatched_partial(&self.partial, &self.file)?.into());
+        }
         input.rewind()?;
         let index = check_partial(&self.partial, &self.file, &input, &mut std::io::sink())?;
         if sync {
@@ -307,7 +313,7 @@ impl StagedFile {
         Ok(())
     }
 
-    fn extend_prefix(&mut self, buffer: &mut Vec<u8>) -> Result<()> {
+    fn extend_prefix(&mut self) -> Result<()> {
         let Some(&end) = self.ranges.get(&self.prefix) else {
             return Ok(());
         };
@@ -317,14 +323,10 @@ impl StagedFile {
             .context("missing out-of-order staging file")?;
         let output = self.output.as_mut().expect("staging output is open");
         input.seek(SeekFrom::Start(self.prefix - self.file.offset))?;
-        buffer.resize(HASH_BUFFER_BYTES, 0);
-        let mut remaining = end - self.prefix;
-        while remaining != 0 {
-            let count = usize::try_from(remaining.min(buffer.len() as u64))?;
-            input.read_exact(&mut buffer[..count])?;
-            output.write_all(&buffer[..count])?;
-            remaining -= count as u64;
-        }
+        ensure!(
+            io::copy(&mut input.take(end - self.prefix), output)? == end - self.prefix,
+            "staging range was truncated"
+        );
         self.ranges.remove(&self.prefix);
         self.prefix = end;
         if self.ranges.is_empty() {

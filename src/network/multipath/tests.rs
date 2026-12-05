@@ -230,11 +230,7 @@ fn interrupted_out_of_order_staging_does_not_extend_resume_prefix() {
     let second = ChunkKey::at(0, &file, first.end()).unwrap();
     let mut writer = StagedFile::new(&share, file.clone()).unwrap();
     writer
-        .write(
-            second,
-            &payload[usize::try_from(second.offset).unwrap()..],
-            &mut Vec::new(),
-        )
+        .write(second, &payload[usize::try_from(second.offset).unwrap()..])
         .unwrap();
     drop(writer);
     assert_eq!(fs::read(&partial).unwrap(), payload[..73]);
@@ -244,18 +240,10 @@ fn interrupted_out_of_order_staging_does_not_extend_resume_prefix() {
     let mut writer = StagedFile::new(&share, file).unwrap();
     assert!(!scratch.exists());
     writer
-        .write(
-            second,
-            &payload[usize::try_from(second.offset).unwrap()..],
-            &mut Vec::new(),
-        )
+        .write(second, &payload[usize::try_from(second.offset).unwrap()..])
         .unwrap();
     writer
-        .write(
-            first,
-            &payload[73..usize::try_from(first.end()).unwrap()],
-            &mut Vec::new(),
-        )
+        .write(first, &payload[73..usize::try_from(first.end()).unwrap()])
         .unwrap();
     assert!(writer.complete());
     assert_eq!(writer.remaining(), 0);
@@ -348,6 +336,52 @@ fn mixed_hash_failure_restarts_from_zero_and_only_excludes_a_proven_bad_peer() {
     assert!(matches!(task.state, ObjectState::Queued));
 }
 
+#[test]
+fn full_transfer_persists_the_verified_chunk_index() {
+    use std::fs;
+
+    use sha2::{Digest as _, Sha256};
+
+    use crate::{
+        chunk_hashes::CHUNK_BYTES, manifest::Manifest, network::tests::active_share, types::ShareId,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("share");
+    fs::create_dir(&root).unwrap();
+    let id = ShareId::random();
+    let share = active_share(
+        &root,
+        Manifest::empty(id, 0),
+        iroh::SecretKey::from_bytes(&[31; 32]).public(),
+    );
+    let mut data = vec![0; 4 * 1024 * 1024 + 7];
+    for (i, chunk) in data.chunks_mut(CHUNK_BYTES as usize).enumerate() {
+        chunk.fill(u8::try_from(i).unwrap());
+    }
+    let hash = hex::encode(Sha256::digest(&data));
+    let file = TransferFile {
+        path: hash.clone(),
+        sha256: hash.clone(),
+        size: data.len() as u64,
+        offset: 0,
+    };
+    let mut staged = StagedFile::new(&share, file.clone()).unwrap();
+    let chunks = data.chunks(CHUNK_BYTES as usize);
+    for (number, chunk) in chunks.clone().enumerate().rev() {
+        let key = ChunkKey::at(0, &file, number as u64 * u64::from(CHUNK_BYTES)).unwrap();
+        staged.write(key, chunk).unwrap();
+    }
+    staged.prepare(&share, false).unwrap();
+    let expected: Vec<_> = chunks
+        .flat_map(|data| *blake3::hash(data).as_bytes())
+        .collect();
+    assert_eq!(
+        share.paths.load_object_index(id, &hash, file.size),
+        Some(expected)
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn verified_partials_are_published_together_by_the_durability_batch() {
@@ -382,7 +416,7 @@ fn verified_partials_are_published_together_by_the_durability_batch() {
         };
         let key = ChunkKey::at(0, &file, 0).unwrap();
         let mut partial = StagedFile::new(&share, file).unwrap();
-        partial.write(key, bytes, &mut Vec::new()).unwrap();
+        partial.write(key, bytes).unwrap();
         let InstallOutcome::Pending(verified) = partial.prepare(&share, true).unwrap() else {
             panic!("fresh payload should wait for batch publication");
         };

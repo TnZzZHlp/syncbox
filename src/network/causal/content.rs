@@ -1,12 +1,19 @@
-use std::{fs::File, io::Read as _};
+use std::{
+    fs::File,
+    io::{self, Read, Seek as _, Write},
+};
 
 use anyhow::{Result, ensure};
 use sha2::{Digest as _, Sha256};
 
-use crate::{chunk_hashes::IndexBuilder, manifest::hash_file, network::state::ActiveShare};
+use crate::{chunk_hashes::IndexBuilder, network::state::ActiveShare};
 
 #[cfg(unix)]
 use crate::types::FileStamp;
+
+mod pipeline;
+
+use pipeline::copy_scanned;
 
 pub(super) fn capture_scanned(
     share: &ActiveShare,
@@ -15,13 +22,33 @@ pub(super) fn capture_scanned(
     previous: Option<&str>,
     buffer: &mut [u8],
 ) -> Result<String> {
-    let Some(mut index) = IndexBuilder::new(size) else {
-        return hash_file(input, buffer);
-    };
+    if size <= buffer.len() as u64 {
+        let data = &mut buffer[..usize::try_from(size)?];
+        read_exact(input, data)?;
+        ensure!(input.read(&mut [0])? == 0, ContentMismatch);
+        let hash = hex::encode(Sha256::digest(&*data));
+        if previous != Some(hash.as_str()) && !share.causal_object_checks.has(share, &hash, size)? {
+            share
+                .causal_object_checks
+                .write_verified(share, &hash, |output| Ok(output.write_all(data)?))?;
+            share
+                .causal_objects_dirty
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        return Ok(hash);
+    }
+    let mut index = IndexBuilder::new(size);
     let (hash, publish) = share
         .paths
         .capture_scanned_object(share.share_id, |output| {
-            let hash = copy_hashed(input, output, size, Some(&mut index))?;
+            let hash = if try_reflink(input, output) {
+                output.rewind()?;
+                copy_scanned(&*output, &mut io::sink(), size, index.as_mut(), buffer)?
+            } else {
+                let hash = copy_scanned(input, output, size, index.as_mut(), buffer)?;
+                output.set_len(size)?;
+                hash
+            };
             let publish = previous != Some(hash.as_str())
                 && !share.causal_object_checks.has(share, &hash, size)?;
             #[cfg(unix)]
@@ -49,9 +76,11 @@ pub(super) fn capture_scanned(
         }
         #[cfg(not(unix))]
         let () = stamp;
-        share
-            .paths
-            .save_object_index(share.share_id, &hash, &index.finish());
+        if let Some(index) = index {
+            share
+                .paths
+                .save_object_index(share.share_id, &hash, &index.finish());
+        }
     }
     Ok(hash)
 }
@@ -61,56 +90,76 @@ pub(super) fn capture_scanned(
 pub(in crate::network) struct ContentMismatch;
 
 pub(in crate::network) fn copy_verified(
-    input: impl std::io::Read,
-    output: &mut impl std::io::Write,
+    input: impl Read,
+    output: &mut impl Write,
     size: u64,
     expected: &str,
 ) -> Result<()> {
-    verify(&copy_hashed(input, output, size, None)?, expected)
+    verify(
+        &copy_hashed(input, output, size, None, &mut hash_buffer(size))?,
+        expected,
+    )
 }
 
 pub(in crate::network) fn copy_verified_indexed(
-    input: impl std::io::Read,
-    output: &mut impl std::io::Write,
+    input: impl Read,
+    output: &mut impl Write,
     size: u64,
     expected: &str,
 ) -> Result<Option<Vec<u8>>> {
     let mut index = IndexBuilder::new(size);
-    verify(&copy_hashed(input, output, size, index.as_mut())?, expected)?;
+    let hash = copy_hashed(input, output, size, index.as_mut(), &mut hash_buffer(size))?;
+    verify(&hash, expected)?;
     Ok(index.map(IndexBuilder::finish))
 }
 
+fn hash_buffer(size: u64) -> Vec<u8> {
+    vec![
+        0;
+        usize::try_from(size.min(crate::network::HASH_BUFFER_BYTES as u64))
+            .expect("bounded buffer size")
+    ]
+}
+
 fn copy_hashed(
-    input: impl std::io::Read,
-    output: &mut impl std::io::Write,
+    mut input: impl Read,
+    output: &mut impl Write,
     size: u64,
     mut index: Option<&mut IndexBuilder>,
+    buffer: &mut [u8],
 ) -> Result<String> {
     let mut hash = Sha256::new();
     let mut remaining = size;
-    let mut input = input.take(size.saturating_add(1));
-    let buffer_len = size.clamp(1, crate::network::HASH_BUFFER_BYTES as u64);
-    let mut buffer = vec![0; usize::try_from(buffer_len)?];
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        let count_bytes = count as u64;
-        ensure!(
-            count_bytes <= remaining,
-            "file grew while capturing content"
-        );
-        remaining -= count_bytes;
-        let data = &buffer[..count];
-        hash.update(data);
+    while remaining != 0 {
+        let count = usize::try_from(remaining.min(buffer.len() as u64))?;
+        let data = &mut buffer[..count];
+        read_exact(&mut input, data)?;
+        remaining -= count as u64;
+        hash.update(&*data);
         if let Some(index) = index.as_deref_mut() {
             index.update(data);
         }
         output.write_all(data)?;
     }
-    ensure!(remaining == 0, ContentMismatch);
+    ensure!(input.read(&mut [0])? == 0, ContentMismatch);
     Ok(hex::encode(hash.finalize()))
+}
+
+fn read_exact(input: &mut impl Read, data: &mut [u8]) -> Result<()> {
+    match input.read_exact(data) {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Err(ContentMismatch.into()),
+        result => Ok(result?),
+    }
+}
+
+pub(in crate::network) fn try_reflink(source: &File, output: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    return rustix::fs::ioctl_ficlone(output, source).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source, output);
+        false
+    }
 }
 
 fn verify(actual: &str, expected: &str) -> Result<()> {

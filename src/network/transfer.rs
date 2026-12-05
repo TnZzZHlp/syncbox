@@ -117,8 +117,11 @@ pub(super) fn copy_partial(
 ) -> Result<Option<Vec<u8>>> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("unable to inspect transfer partial {}", path.display()))?;
-    if !metadata.is_file() || metadata.len() != file.size {
-        bail!("transfer partial has an invalid size");
+    if !metadata.is_file() {
+        bail!("transfer partial is not a regular file");
+    }
+    if metadata.len() != file.size {
+        return Err(discard_mismatched_partial(path, file)?.into());
     }
     let source = fs::File::open(path)
         .with_context(|| format!("unable to open transfer partial {}", path.display()))?;
@@ -136,13 +139,20 @@ pub(super) fn check_partial(
         .as_ref()
         .is_err_and(anyhow::Error::is::<ContentMismatch>)
     {
-        fs::remove_file(path).with_context(|| {
-            format!(
-                "transfer partial hash does not match its manifest for {}; unable to remove invalid transfer partial",
-                file.path
-            )
-        })?;
-        return Err(PartialHashMismatch(file.path.clone()).into());
+        return Err(discard_mismatched_partial(path, file)?.into());
     }
     result
+}
+
+pub(super) fn discard_mismatched_partial(
+    path: &Path,
+    file: &TransferFile,
+) -> Result<PartialHashMismatch> {
+    fs::remove_file(path).with_context(|| {
+        format!(
+            "transfer partial hash does not match its manifest for {}; unable to remove invalid transfer partial",
+            file.path
+        )
+    })?;
+    Ok(PartialHashMismatch(file.path.clone()))
 }

@@ -22,7 +22,7 @@ mod objects;
 mod progress;
 mod replica;
 
-pub(super) use content::{ContentMismatch, copy_verified_indexed};
+pub(super) use content::{ContentMismatch, copy_verified_indexed, try_reflink};
 pub(super) use exchange::{Role, synchronize};
 pub(super) use migrate::migrate;
 pub(super) use objects::{ObjectChecks, run_audits};
