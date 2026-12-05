@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{self, Read as _, Seek as _, SeekFrom},
+    io::{self, Read, Seek as _, SeekFrom},
     path::PathBuf,
 };
 
@@ -41,13 +41,38 @@ impl DeltaPlan {
         })
     }
 
-    pub(super) fn seed(&self, output: &mut File, target_size: u64) -> Result<()> {
-        let mut source = LocalRoot::open(&self.root)?.open_file(&self.hash)?;
+    pub(super) fn open(
+        &self,
+        share: &ActiveShare,
+        output: &File,
+        size: u64,
+    ) -> Result<DeltaSource> {
+        let source = LocalRoot::open(&self.root)?.open_file(&self.hash)?;
         ensure!(
             source.metadata()?.len() == self.size,
             "delta base has changed size"
         );
-        seed(&mut source, output, target_size, &self.missing)
+        #[cfg(unix)]
+        let check = share
+            .causal_object_checks
+            .verified_stamp(&self.hash, self.size, &source)?
+            .is_none()
+            .then(|| BaseCheck {
+                hash: self.hash.clone(),
+                size: self.size,
+            });
+        #[cfg(not(unix))]
+        let _ = share;
+        let cloned = self.size == size && try_reflink(&source, output);
+        Ok(DeltaSource {
+            base: (!cloned).then(|| DeltaBase {
+                source,
+                missing: self.missing.clone(),
+                size,
+            }),
+            #[cfg(unix)]
+            check,
+        })
     }
 }
 
@@ -67,24 +92,93 @@ fn missing_offsets(base: &[u8], base_size: u64, target: &[u8], target_size: u64)
         .collect()
 }
 
-fn seed(source: &mut File, output: &mut File, target_size: u64, missing: &[u64]) -> Result<()> {
-    if source.metadata()?.len() == target_size && try_reflink(source, output) {
-        return Ok(());
+pub(super) struct DeltaSource {
+    pub(super) base: Option<DeltaBase>,
+    #[cfg(unix)]
+    pub(super) check: Option<BaseCheck>,
+}
+
+#[cfg(unix)]
+pub(super) struct BaseCheck {
+    hash: String,
+    size: u64,
+}
+
+#[cfg(unix)]
+impl BaseCheck {
+    pub(super) fn warm(self, share: &ActiveShare) {
+        let started = std::time::Instant::now();
+        let _ = share.causal_object_checks.has(share, &self.hash, self.size);
+        tracing::debug!(bytes = self.size, elapsed = ?started.elapsed(), "delta base object checked");
     }
-    output.set_len(target_size)?;
-    let mut start = 0;
-    for end in missing.iter().copied().chain(std::iter::once(target_size)) {
-        if end > start {
-            source.seek(SeekFrom::Start(start))?;
-            output.seek(SeekFrom::Start(start))?;
-            ensure!(
-                io::copy(&mut (&mut *source).take(end - start), output)? == end - start,
-                "delta base was truncated during assembly"
-            );
+}
+
+pub(super) struct DeltaBase {
+    source: File,
+    missing: Vec<u64>,
+    size: u64,
+}
+
+impl DeltaBase {
+    pub(super) fn reader(self, patch: &mut File) -> impl Read + '_ {
+        DeltaReader {
+            source: self.source,
+            patch,
+            missing: self.missing.into_iter().peekable(),
+            size: self.size,
+            offset: 0,
+            end: 0,
+            from_patch: false,
         }
-        start = end.saturating_add(u64::from(CHUNK_BYTES));
     }
-    Ok(())
+}
+
+struct DeltaReader<'a> {
+    source: File,
+    patch: &'a mut File,
+    missing: std::iter::Peekable<std::vec::IntoIter<u64>>,
+    size: u64,
+    offset: u64,
+    end: u64,
+    from_patch: bool,
+}
+
+impl DeltaReader<'_> {
+    const fn input(&mut self) -> &mut File {
+        if self.from_patch {
+            self.patch
+        } else {
+            &mut self.source
+        }
+    }
+}
+
+impl Read for DeltaReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.offset == self.size || buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.offset == self.end {
+            let next = self.missing.peek().copied().unwrap_or(self.size);
+            self.from_patch = self.offset == next;
+            let end = if self.from_patch {
+                (self.offset + u64::from(CHUNK_BYTES)).min(self.size)
+            } else {
+                next
+            };
+            let offset = self.offset;
+            self.input().seek(SeekFrom::Start(offset))?;
+            self.end = end;
+            if self.from_patch {
+                self.missing.next();
+            }
+        }
+        let count = usize::try_from((self.end - self.offset).min(buffer.len() as u64))
+            .expect("bounded by buffer size");
+        let read = self.input().read(&mut buffer[..count])?;
+        self.offset += read as u64;
+        Ok(read)
+    }
 }
 
 #[cfg(test)]

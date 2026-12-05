@@ -623,7 +623,7 @@ impl Actor {
                         .scheduler
                         .start_object(id, task.file.clone(), missing);
                     self.transfers.scheduler.set_sources(id, sources, count);
-                    task.state = ObjectState::Downloading(staged);
+                    task.state = ObjectState::Downloading(Box::new(staged));
                 }
                 Err(error) => task.state = ObjectState::Failed(format!("{error:#}").into()),
             }
@@ -699,19 +699,24 @@ impl Actor {
         let ObjectState::Downloading(staged) = &mut task.state else {
             return false;
         };
-        if let Err(error) = staged.write(assignment.key, &data) {
+        let written = staged.write(assignment.key, &data);
+        self.transfers.recycle(data);
+        if let Err(error) = written {
             task.state = ObjectState::Failed(format!("{error:#}").into());
             self.remove_work(id);
             return true;
         }
         task.contributors.insert(peer.peer);
         if staged.complete() {
+            if task.file.size >= MIN_DIRECT_BYTES {
+                debug!(bytes = task.file.size, "last object chunk received");
+            }
             let ObjectState::Downloading(staged) =
                 std::mem::replace(&mut task.state, ObjectState::Verifying)
             else {
                 unreachable!()
             };
-            self.verify(id, staged);
+            self.verify(id, *staged);
         }
         false
     }

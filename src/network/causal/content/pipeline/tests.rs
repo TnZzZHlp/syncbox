@@ -1,4 +1,4 @@
-use super::*;
+use super::{super::hash_buffer, *};
 
 #[test]
 fn pipelined_capture_hashes_a_partial_tail_in_order() {
@@ -14,8 +14,20 @@ fn pipelined_capture_hashes_a_partial_tail_in_order() {
     let mut output = Vec::new();
     let mut buffer = hash_buffer(size);
 
-    let actual = copy_scanned(input.as_slice(), &mut output, size, None, &mut buffer).unwrap();
+    let mut index = IndexBuilder::new(size).unwrap();
+    let actual = copy_pipelined(
+        input.as_slice(),
+        &mut output,
+        size,
+        Some(&mut index),
+        &mut buffer,
+    )
+    .unwrap();
+    let expected_index: Vec<_> = input
+        .chunks(crate::chunk_hashes::CHUNK_BYTES as usize)
+        .flat_map(|chunk| *blake3::hash(chunk).as_bytes())
+        .collect();
 
-    assert_eq!(actual, expected);
+    assert_eq!((actual, index.finish()), (expected, expected_index));
     assert_eq!(output, input);
 }

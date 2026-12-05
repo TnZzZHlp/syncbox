@@ -1,8 +1,6 @@
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -23,13 +21,16 @@ use super::{
     super::{
         auth::authenticate_client_stream,
         io::{RecvStream, SendStream, finish_client_stream, write_json},
-        local::safe_local_path,
         run_blocking,
         state::ActiveShare,
         wire::{SESSION_MODE_BYTES, SessionMode, TransferFile, validate_transfer_file_shapes},
     },
     scheduler::ChunkKey,
 };
+
+mod source;
+
+use source::Sources;
 
 const REQUEST_BYTES: usize = 32 * 1024;
 const RESPONSE_BYTES: usize = 1024;
@@ -69,6 +70,7 @@ struct Batch {
     peer: EndpointId,
     files: HashMap<String, (usize, TransferFile)>,
     root: PathBuf,
+    sources: Sources,
 }
 
 #[derive(Default)]
@@ -95,7 +97,12 @@ impl Grants {
             .enumerate()
             .map(|(index, file)| (file.path.clone(), (index, file)))
             .collect();
-        let batch = Arc::new(Batch { peer, files, root });
+        let batch = Arc::new(Batch {
+            peer,
+            files,
+            root,
+            sources: Sources::default(),
+        });
         let mut batches = self.batches.lock().expect("chunk grants lock poisoned");
         let id = loop {
             let id = rand::rng().random();
@@ -161,8 +168,8 @@ pub(in crate::network) async fn serve_chunk_stream(
                     budget.acquire().await?.forget();
                 }
             }
-            read_source(&batch.root, file, key, &mut data)?;
-            write_json(
+            run_blocking(|| batch.sources.read(&batch.root, file, key, &mut data))?;
+            frame::write_json(
                 send,
                 &ChunkDataResponse::Data { length: key.length },
                 RESPONSE_BYTES,
@@ -244,7 +251,12 @@ impl ChunkStream {
         }
     }
 
-    pub(super) async fn pull(&mut self, file: &TransferFile, key: ChunkKey) -> Result<Vec<u8>> {
+    pub(super) async fn pull(
+        &mut self,
+        file: &TransferFile,
+        key: ChunkKey,
+        data: &mut Vec<u8>,
+    ) -> Result<()> {
         write_json(
             &mut self.send,
             &ChunkDataRequest::Pull {
@@ -256,9 +268,9 @@ impl ChunkStream {
         .await?;
         match frame::read_json(&mut self.recv, RESPONSE_BYTES).await? {
             ChunkDataResponse::Data { length } if length == key.length => {
-                let mut data = vec![0; length as usize];
-                self.recv.read_exact(&mut data).await?;
-                Ok(data)
+                data.resize(length as usize, 0);
+                self.recv.read_exact(data).await?;
+                Ok(())
             }
             ChunkDataResponse::Error { .. } => bail!("peer could not read the requested chunk"),
             _ => bail!("unexpected chunk response"),
@@ -297,25 +309,4 @@ fn range(file: &TransferFile, key: ChunkKey) -> Range {
         offset: key.offset,
         length: key.length,
     }
-}
-
-fn read_source(root: &Path, file: &TransferFile, key: ChunkKey, data: &mut Vec<u8>) -> Result<()> {
-    run_blocking(|| {
-        let path = safe_local_path(root, &file.path)?;
-        let metadata = std::fs::symlink_metadata(&path)?;
-        ensure!(
-            metadata.is_file() && metadata.len() == file.size,
-            "chunk source changed before transfer"
-        );
-        let mut source = File::open(&path)?;
-        source.seek(SeekFrom::Start(key.offset))?;
-        data.resize(key.length as usize, 0);
-        source.read_exact(data)?;
-        let after = std::fs::symlink_metadata(path)?;
-        ensure!(
-            after.is_file() && after.len() == file.size,
-            "chunk source changed during transfer"
-        );
-        Ok(())
-    })
 }

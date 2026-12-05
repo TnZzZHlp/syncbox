@@ -13,7 +13,7 @@ use crate::types::FileStamp;
 
 mod pipeline;
 
-use pipeline::copy_scanned;
+use pipeline::copy_pipelined;
 
 pub(super) fn capture_scanned(
     share: &ActiveShare,
@@ -43,9 +43,9 @@ pub(super) fn capture_scanned(
         .capture_scanned_object(share.share_id, |output| {
             let hash = if try_reflink(input, output) {
                 output.rewind()?;
-                copy_scanned(&*output, &mut io::sink(), size, index.as_mut(), buffer)?
+                copy_pipelined(&*output, &mut io::sink(), size, index.as_mut(), buffer)?
             } else {
-                let hash = copy_scanned(input, output, size, index.as_mut(), buffer)?;
+                let hash = copy_pipelined(input, output, size, index.as_mut(), buffer)?;
                 output.set_len(size)?;
                 hash
             };
@@ -108,7 +108,7 @@ pub(in crate::network) fn copy_verified_indexed(
     expected: &str,
 ) -> Result<Option<Vec<u8>>> {
     let mut index = IndexBuilder::new(size);
-    let hash = copy_hashed(input, output, size, index.as_mut(), &mut hash_buffer(size))?;
+    let hash = copy_pipelined(input, output, size, index.as_mut(), &mut hash_buffer(size))?;
     verify(&hash, expected)?;
     Ok(index.map(IndexBuilder::finish))
 }

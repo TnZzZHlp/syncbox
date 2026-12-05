@@ -151,6 +151,20 @@ impl ConnectionPool {
     }
 }
 
+pub(super) fn quic_transport_config() -> QuicTransportConfig {
+    const MIB: u32 = 1024 * 1024;
+
+    QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(
+            MAX_CONNECTION_STREAMS
+                + u32::try_from(MAX_INCOMING_HANDLERS).expect("chunk stream limit fits QUIC"),
+        ))
+        .stream_receive_window(VarInt::from_u32(8 * MIB))
+        .receive_window(VarInt::from_u32(32 * MIB))
+        .send_window(32 * u64::from(MIB))
+        .build()
+}
+
 pub(super) async fn bind_endpoint(
     secret_key: iroh::SecretKey,
     discovery: DiscoveryMode,
@@ -160,15 +174,7 @@ pub(super) async fn bind_endpoint(
         .address_lookup(PkarrPublisher::n0_dns().addr_filter(AddrFilter::unfiltered()))
         .address_lookup(PkarrResolver::n0_dns())
         .address_lookup(DnsAddressLookup::n0_dns())
-        .transport_config(
-            QuicTransportConfig::builder()
-                .max_concurrent_bidi_streams(VarInt::from_u32(
-                    MAX_CONNECTION_STREAMS
-                        + u32::try_from(MAX_INCOMING_HANDLERS)
-                            .expect("chunk stream limit fits QUIC"),
-                ))
-                .build(),
-        )
+        .transport_config(quic_transport_config())
         .secret_key(secret_key)
         .alpns(vec![SYNCBOX_ALPN.to_vec()])
         .bind()

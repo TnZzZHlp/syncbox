@@ -15,7 +15,7 @@ use tokio::{sync::OwnedSemaphorePermit, task::JoinSet, time::timeout};
 use crate::types::ShareConfig;
 
 use super::{
-    super::{HANDSHAKE_TIMEOUT, SYNCBOX_ALPN},
+    super::{HANDSHAKE_TIMEOUT, SYNCBOX_ALPN, transport::quic_transport_config},
     protocol::{BatchId, ChunkStream},
 };
 
@@ -116,6 +116,7 @@ pub(super) async fn dial(
             .clear_ip_transports()
             .bind_addr(bind)?
             .relay_mode(RelayMode::Disabled)
+            .transport_config(quic_transport_config())
             .secret_key(endpoint.secret_key().clone())
             .alpns(vec![SYNCBOX_ALPN.to_vec()])
             .bind()

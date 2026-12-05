@@ -21,6 +21,8 @@ use super::{
     scheduler::{self, Assignment, ChunkScheduler, PathId, SourceId},
 };
 
+const MAX_IDLE_BUFFERS: usize = 8;
+
 pub(super) struct ChunkResult {
     stream: ChunkStream,
     pub(super) data: Vec<u8>,
@@ -40,6 +42,7 @@ pub(super) struct Transfers {
     paths: HashMap<PathId, Path>,
     pending: HashMap<PathId, AbortHandle>,
     attempts: HashMap<u64, AbortHandle>,
+    buffers: Vec<Vec<u8>>,
     next_path: PathId,
 }
 
@@ -157,11 +160,18 @@ impl Transfers {
             batch,
             file,
             assignment,
+            self.buffers.pop().unwrap_or_default(),
         );
         let handle = self
             .receiving
             .spawn(async move { (assignment, transfer.run().await) });
         self.attempts.insert(assignment.id, handle);
+    }
+
+    pub(super) fn recycle(&mut self, data: Vec<u8>) {
+        if self.buffers.len() < MAX_IDLE_BUFFERS {
+            self.buffers.push(data);
+        }
     }
 
     pub(super) fn finish_attempt(
@@ -212,6 +222,7 @@ struct ChunkTransfer {
     batch: BatchId,
     file: TransferFile,
     key: scheduler::ChunkKey,
+    data: Vec<u8>,
 }
 
 impl ChunkTransfer {
@@ -221,6 +232,7 @@ impl ChunkTransfer {
         batch: BatchId,
         file: &TransferFile,
         assignment: Assignment,
+        data: Vec<u8>,
     ) -> Self {
         Self {
             connection: path.connection.clone(),
@@ -231,10 +243,11 @@ impl ChunkTransfer {
             batch,
             file: file.clone(),
             key: assignment.key,
+            data,
         }
     }
 
-    async fn run(self) -> Result<ChunkResult> {
+    async fn run(mut self) -> Result<ChunkResult> {
         validate_path(&self.connection, self.addr)?;
         let mut stream = match self.stream {
             Some(stream) => stream,
@@ -243,11 +256,11 @@ impl ChunkTransfer {
             }
         };
         let started = Instant::now();
-        let data = stream.pull(&self.file, self.key).await?;
+        stream.pull(&self.file, self.key, &mut self.data).await?;
         validate_path(&self.connection, self.addr)?;
         Ok(ChunkResult {
             stream,
-            data,
+            data: self.data,
             elapsed: started.elapsed(),
             rtt: rtt(&self.connection),
         })

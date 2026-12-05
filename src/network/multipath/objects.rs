@@ -45,7 +45,7 @@ pub(super) struct ObjectTask {
 
 pub(super) enum ObjectState {
     Queued,
-    Downloading(StagedFile),
+    Downloading(Box<StagedFile>),
     Verifying,
     #[cfg(target_os = "linux")]
     Staged,

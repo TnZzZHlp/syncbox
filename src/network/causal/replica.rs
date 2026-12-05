@@ -145,6 +145,7 @@ fn scan_with_snapshot(
             },
         )?
     };
+    tracing::debug!(elapsed = ?started.elapsed(), compare_previous, "causal directory scanned");
     let actual_paths = LocalPaths::new(&actual)?;
     let mut changes = 0;
     for (path, dot) in &projection.visible {

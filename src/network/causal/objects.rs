@@ -77,7 +77,7 @@ impl ObjectChecks {
     }
 
     #[cfg(unix)]
-    pub(super) fn verified_stamp(
+    pub(in crate::network) fn verified_stamp(
         &self,
         hash: &str,
         size: u64,

@@ -711,7 +711,9 @@ impl MaterializedFile<'_> {
             options.mode(0o600);
         }
         let mut output = options.open(path)?;
+        let started = std::time::Instant::now();
         self.fill(&mut output)?;
+        let copy = started.elapsed();
         #[cfg(unix)]
         if let Some(mode) = self.permissions {
             use std::os::unix::fs::PermissionsExt as _;
@@ -723,6 +725,9 @@ impl MaterializedFile<'_> {
             batch.stage(&output)?;
         } else {
             output.sync_all()?;
+        }
+        if self.size >= 4 * 1024 * 1024 {
+            tracing::debug!(bytes = self.size, ?copy, elapsed = ?started.elapsed(), "object materialized to staging");
         }
         Ok(())
     }

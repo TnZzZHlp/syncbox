@@ -8,21 +8,27 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
+#[cfg(all(test, unix))]
+mod tests;
+#[cfg(unix)]
+mod verification;
+#[cfg(unix)]
+use crate::network::causal::ContentMismatch;
+#[cfg(unix)]
+use verification::Verification;
+
 #[cfg(target_os = "linux")]
 use crate::storage::PayloadBatch;
 #[cfg(unix)]
-use crate::{
-    network::transfer::{check_partial, discard_mismatched_partial},
-    types::FileStamp,
-};
+use crate::{network::transfer::discard_mismatched_partial, types::FileStamp};
 
 use super::{
     super::{
         state::ActiveShare,
-        transfer::{copy_partial, ensure_partial_file, partial_path, partial_size},
+        transfer::{check_partial, copy_partial, ensure_partial_file, partial_path, partial_size},
         wire::{TransferFile, validate_transfer_file_shapes},
     },
-    delta::DeltaPlan,
+    delta::{DeltaPlan, DeltaSource},
     scheduler::ChunkKey,
 };
 
@@ -43,6 +49,9 @@ pub(super) struct StagedFile {
     scratch: Option<(PathBuf, File)>,
     ranges: BTreeMap<u64, u64>,
     delta: Option<DeltaScratch>,
+    delta_source: Option<DeltaSource>,
+    #[cfg(unix)]
+    streaming: Option<(Verification, FileStamp)>,
 }
 
 pub(super) enum InstallOutcome {
@@ -129,8 +138,17 @@ impl StagedFile {
         );
         remove_stale_scratch(&partial.with_extension("ranges"))?;
         remove_stale_scratch(&partial.with_extension("delta"))?;
+        remove_stale_scratch(&partial.with_extension("assembled"))?;
         let mut output = ensure_partial_file(&partial, file.offset)?;
         output.seek(SeekFrom::Start(file.offset))?;
+        #[cfg(unix)]
+        let streaming = if file.offset == 0
+            && let Some(worker) = Verification::start(&output, file.size, &file.sha256)
+        {
+            FileStamp::new(&output.metadata()?).map(|stamp| (worker, stamp))
+        } else {
+            None
+        };
         Ok(Self {
             prefix: file.offset,
             remaining: file.size - file.offset,
@@ -140,6 +158,9 @@ impl StagedFile {
             scratch: None,
             ranges: BTreeMap::new(),
             delta: None,
+            delta_source: None,
+            #[cfg(unix)]
+            streaming,
         })
     }
 
@@ -151,9 +172,9 @@ impl StagedFile {
     ) -> Result<Self> {
         let path = partial_path(share, &file.path, &file.sha256).with_extension("delta");
         remove_stale_scratch(&path)?;
-        let mut output = ensure_partial_file(&path, 0)?;
+        let output = ensure_partial_file(&path, 0)?;
         let delta = DeltaScratch(path.clone());
-        plan.seed(&mut output, file.size)?;
+        let delta_source = plan.open(share, &output, file.size)?;
         let remaining = plan
             .missing
             .iter()
@@ -174,6 +195,9 @@ impl StagedFile {
             scratch: None,
             ranges: BTreeMap::new(),
             delta: Some(delta),
+            delta_source: Some(delta_source),
+            #[cfg(unix)]
+            streaming: None,
         })
     }
 
@@ -198,6 +222,18 @@ impl StagedFile {
             self.remaining -= u64::from(key.length);
             return Ok(());
         }
+        #[cfg(unix)]
+        if let Some((_, stamp)) = &self.streaming
+            && FileStamp::new(
+                &self
+                    .output
+                    .as_ref()
+                    .expect("staging output is open")
+                    .metadata()?,
+            ) != Some(*stamp)
+        {
+            self.streaming = None;
+        }
         if key.offset < self.prefix
             || self
                 .ranges
@@ -205,7 +241,7 @@ impl StagedFile {
                 .next_back()
                 .is_some_and(|(_, &end)| end >= key.end())
         {
-            return self.extend_prefix();
+            return self.advance_prefix();
         }
         if key.offset == self.prefix {
             self.output
@@ -217,20 +253,39 @@ impl StagedFile {
             self.write_ahead(key, data)?;
         }
         self.remaining -= u64::from(key.length);
-        self.extend_prefix()
+        self.advance_prefix()
+    }
+
+    fn advance_prefix(&mut self) -> Result<()> {
+        self.extend_prefix()?;
+        #[cfg(unix)]
+        if let Some((worker, stamp)) = &mut self.streaming {
+            *stamp = FileStamp::new(
+                &self
+                    .output
+                    .as_ref()
+                    .expect("staging output is open")
+                    .metadata()?,
+            )
+            .context("invalid transfer partial")?;
+            worker.advance(self.prefix);
+        }
+        Ok(())
     }
 
     pub(super) fn prepare(self, share: &ActiveShare, batch: bool) -> Result<InstallOutcome> {
         ensure!(self.complete(), "transfer completed with missing chunks");
         #[cfg(target_os = "linux")]
         if batch && self.file.offset == 0 {
-            return self.verify(false).map(InstallOutcome::Pending);
+            return self
+                .verify_with_base(share, false)
+                .map(InstallOutcome::Pending);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = batch;
         #[cfg(unix)]
         {
-            let partial = self.verify(true)?;
+            let partial = self.verify_with_base(share, true)?;
             share.paths.prepare_object_batch(share.share_id)?;
             partial.promote(share)?;
             share.paths.flush_objects(share.share_id)?;
@@ -238,17 +293,69 @@ impl StagedFile {
         #[cfg(not(unix))]
         {
             let mut staged = self;
-            drop(staged.output.take());
-            install_partial(share, &staged.file, &staged.partial)?;
+            if let Some(base) = staged.delta_source.take().and_then(|delta| delta.base) {
+                let mut patch = staged.output.take().expect("staging output is open");
+                let index = share.causal_object_checks.write_verified(
+                    share,
+                    &staged.file.sha256,
+                    |output| {
+                        check_partial(
+                            &staged.partial,
+                            &staged.file,
+                            base.reader(&mut patch),
+                            output,
+                        )
+                    },
+                )?;
+                if let Some(index) = index {
+                    share
+                        .paths
+                        .save_object_index(share.share_id, &staged.file.sha256, &index);
+                }
+            } else {
+                drop(staged.output.take());
+                install_partial(share, &staged.file, &staged.partial)?;
+            }
         }
         Ok(InstallOutcome::Installed)
+    }
+
+    #[cfg(unix)]
+    fn verify_with_base(mut self, share: &ActiveShare, sync: bool) -> Result<VerifiedPartial> {
+        let check = self
+            .delta_source
+            .as_mut()
+            .and_then(|delta| delta.check.take());
+        if let Some(check) = check
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+        {
+            return std::thread::scope(|scope| {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, move || check.warm(share));
+                self.verify(sync)
+            });
+        }
+        self.verify(sync)
     }
 
     #[cfg(unix)]
     fn verify(mut self, sync: bool) -> Result<VerifiedPartial> {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
+        let started = std::time::Instant::now();
         let mut input = self.output.take().expect("staging output is open");
+        let assembled = if let Some(base) = self.delta_source.take().and_then(|delta| delta.base) {
+            let path = self.partial.with_extension("assembled");
+            remove_stale_scratch(&path)?;
+            let mut output = ensure_partial_file(&path, 0)?;
+            let assembly = DeltaScratch(path.clone());
+            let index = check_partial(&path, &self.file, base.reader(&mut input), &mut output)?;
+            input = output;
+            self.partial = path;
+            self.delta = Some(assembly);
+            Some(index)
+        } else {
+            None
+        };
         let mut metadata = input.metadata()?;
         ensure!(
             metadata.nlink() == 1,
@@ -262,10 +369,27 @@ impl StagedFile {
         if before.size != self.file.size {
             return Err(discard_mismatched_partial(&self.partial, &self.file)?.into());
         }
-        input.rewind()?;
-        let index = check_partial(&self.partial, &self.file, &input, &mut std::io::sink())?;
+        let index = if let Some(index) = assembled {
+            index
+        } else if let Some((worker, stamp)) = self.streaming.take()
+            && stamp == before
+        {
+            match worker.finish() {
+                Err(error) if error.is::<ContentMismatch>() => {
+                    return Err(discard_mismatched_partial(&self.partial, &self.file)?.into());
+                }
+                result => result?,
+            }
+        } else {
+            input.rewind()?;
+            check_partial(&self.partial, &self.file, &input, &mut std::io::sink())?
+        };
+        let verification = started.elapsed();
         if sync {
             input.sync_all()?;
+        }
+        if self.file.size >= 4 * 1024 * 1024 {
+            tracing::debug!(bytes = self.file.size, ?verification, elapsed = ?started.elapsed(), "staged object verified");
         }
         ensure!(
             FileStamp::new(&input.metadata()?) == Some(before),
