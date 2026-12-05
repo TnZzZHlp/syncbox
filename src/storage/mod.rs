@@ -27,6 +27,8 @@ mod atomic;
 mod causal;
 mod locks;
 mod migration;
+#[cfg(any(unix, windows))]
+mod scan_cache;
 
 use atomic::{
     atomic_write, atomic_write_json, atomic_write_json_bounded, create_secure_dir, read_bounded,
@@ -34,9 +36,10 @@ use atomic::{
 };
 use locks::{acquire_lock, create_lock_file, try_acquire_lock};
 
+pub(crate) use atomic::sync_parent_directory as flush_directory;
 #[cfg(unix)]
 pub(crate) use causal::ParentMode;
-pub(crate) use causal::{CausalStore, Installation, flush_directory, replace_materialized};
+pub(crate) use causal::{CausalStore, Installation, replace_materialized};
 
 pub(crate) const SMALL_STATE_MAX_BYTES: u64 = 1024 * 1024;
 pub(crate) const MANIFEST_MAX_BYTES: u64 = 64 * 1024 * 1024;

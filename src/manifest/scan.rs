@@ -13,7 +13,14 @@ use iroh::EndpointId;
 use sha2::{Digest as _, Sha256};
 use walkdir::WalkDir;
 
-use crate::types::{FileStamp, HlcTimestamp, ShareId};
+#[cfg(not(windows))]
+pub(super) use crate::types::FileStamp as ScanStamp;
+use crate::types::{HlcTimestamp, ShareId};
+
+#[cfg(windows)]
+pub(super) mod windows;
+#[cfg(windows)]
+pub(super) use windows::ScanStamp;
 
 #[cfg(not(windows))]
 use super::model::{SymlinkEntry, validate_symlink_target};
@@ -21,12 +28,10 @@ use super::{
     LocalRoot, MAX_MANIFEST_ENTRIES,
     model::{DirectoryEntry, Manifest, ManifestEntry},
     path::relative_manifest_path,
+    scan_cache::ScanHashes,
 };
 
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
-
-#[derive(Default)]
-pub struct ScanHashes(BTreeMap<String, (FileStamp, String)>);
 
 pub fn scan_live_manifest(
     root: &Path,
@@ -36,7 +41,8 @@ pub fn scan_live_manifest(
     hashes: &mut ScanHashes,
 ) -> Result<Manifest> {
     let source = LocalRoot::open(root)?;
-    let hashes = cfg!(unix).then_some(hashes);
+    #[cfg(windows)]
+    let cache_supported = windows::hash_cache_supported(&source);
     let mut manifest = Manifest::empty(share, now_ms);
     let version = HlcTimestamp {
         wall_ms: 0,
@@ -44,7 +50,9 @@ pub fn scan_live_manifest(
         author: *endpoint.as_bytes(),
     };
     let mut hash_buffer = Vec::new();
-    let mut next_hashes = BTreeMap::new();
+    let mut cache_hits = 0;
+    let mut hash_updates = BTreeMap::new();
+    let mut hash_evictions = Vec::new();
     for entry in WalkDir::new(root)
         .follow_root_links(false)
         .follow_links(false)
@@ -95,39 +103,67 @@ pub fn scan_live_manifest(
                 },
             );
         } else {
-            let stamp = hashes.as_ref().and_then(|_| FileStamp::new(&metadata));
-            let cached = hashes
-                .as_ref()
-                .and_then(|hashes| hashes.0.get(&path))
-                .filter(|(cached, _)| Some(*cached) == stamp);
-            let (size, modified_at_ns, sha256, permissions) = if let Some((stamp, hash)) = cached {
+            #[cfg(not(windows))]
+            let stamp = cfg!(unix).then(|| ScanStamp::new(&metadata)).flatten();
+            #[cfg(windows)]
+            let stamp = cache_supported
+                .then(|| windows::read_stamp(&source, &path))
+                .flatten()
+                .filter(|stamp| stamp.matches_metadata(&metadata));
+            let cacheable = ScanHashes::cacheable_stamp(stamp, now_ms);
+            let cached = cacheable.and_then(|stamp| hashes.get(&path, stamp));
+            let (size, modified_at_ns, sha256, permissions) = if let Some(hash) = cached {
+                cache_hits += 1;
                 (
-                    stamp.size,
+                    metadata.len(),
                     modified_at_ns(&metadata),
-                    hash.clone(),
+                    hash.to_owned(),
                     permissions_from_metadata(&metadata),
                 )
             } else {
                 if hash_buffer.is_empty() {
                     hash_buffer.resize(HASH_BUFFER_SIZE, 0);
                 }
-                let result =
-                    hash_stable_file(entry.path(), &metadata, stamp, &mut hash_buffer, || {
+                #[cfg(not(windows))]
+                let stamp_matches = |_: &File, metadata: &fs::Metadata| {
+                    stamp.is_none_or(|stamp| ScanStamp::new(metadata) == Some(stamp))
+                };
+                #[cfg(windows)]
+                let stamp_matches = |file: &File, metadata: &fs::Metadata| {
+                    stamp.is_none_or(|stamp| ScanStamp::read(file, metadata) == Some(stamp))
+                };
+                let result = hash_stable_file(
+                    entry.path(),
+                    &metadata,
+                    &mut hash_buffer,
+                    || {
+                        #[cfg(windows)]
+                        if stamp.is_some() {
+                            return source.open_stable_file(&path);
+                        }
                         source.open_file(&path)
-                    })?;
+                    },
+                    stamp_matches,
+                )?;
+                #[cfg(not(windows))]
                 if let Some(stamp) = stamp
-                    && FileStamp::new(&fs::symlink_metadata(entry.path())?) != Some(stamp)
+                    && ScanStamp::new(&fs::symlink_metadata(entry.path())?) != Some(stamp)
                 {
                     bail!(
                         "local file changed while it was being scanned: {}",
                         entry.path().display()
                     );
                 }
+                #[cfg(windows)]
+                let cacheable =
+                    cacheable.filter(|&stamp| windows::read_stamp(&source, &path) == Some(stamp));
+                if let Some(stamp) = cacheable {
+                    hash_updates.insert(path.clone(), (stamp, result.2.clone()));
+                } else if hashes.contains(&path) {
+                    hash_evictions.push(path.clone());
+                }
                 result
             };
-            if let Some(stamp) = stamp {
-                next_hashes.insert(path.clone(), (stamp, sha256.clone()));
-            }
             manifest.entries.insert(
                 path,
                 ManifestEntry {
@@ -140,19 +176,17 @@ pub fn scan_live_manifest(
             );
         }
     }
-    if let Some(hashes) = hashes {
-        hashes.0 = next_hashes;
-    }
     manifest.validate(share)?;
+    hashes.update(cache_hits, hash_updates, hash_evictions, &manifest.entries);
     Ok(manifest)
 }
 
 fn hash_stable_file(
     path: &Path,
     expected_metadata: &fs::Metadata,
-    expected_stamp: Option<FileStamp>,
     buffer: &mut [u8],
     open: impl Fn() -> Result<File>,
+    stamp_matches: impl Fn(&File, &fs::Metadata) -> bool,
 ) -> Result<(u64, u64, String, Option<u16>)> {
     let first_size = expected_metadata.len();
     let first_modified = modified_at_ns(expected_metadata);
@@ -160,6 +194,10 @@ fn hash_stable_file(
     for _ in 0..3 {
         let mut file =
             open().with_context(|| format!("unable to open local file {}", path.display()))?;
+        #[cfg(windows)]
+        if !stamp_matches(&file, &file.metadata()?) {
+            continue;
+        }
         let mut hasher = Sha256::new();
         loop {
             let count = file
@@ -175,7 +213,7 @@ fn hash_stable_file(
             .with_context(|| format!("unable to inspect local file {}", path.display()))?;
         if after.len() == first_size
             && modified_at_ns(&after) == first_modified
-            && expected_stamp.is_none_or(|stamp| FileStamp::new(&after) == Some(stamp))
+            && stamp_matches(&file, &after)
             && first_permissions == permissions_from_metadata(&after)
         {
             return Ok((

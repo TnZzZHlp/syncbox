@@ -32,6 +32,16 @@ const fn set_dir_permissions(_path: &Path) -> Result<()> {
 pub(super) fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     let metadata =
         fs::metadata(path).with_context(|| format!("unable to inspect {}", path.display()))?;
+    let len = check_read_size(&metadata, path, max_bytes)?;
+    let file = File::open(path).with_context(|| format!("unable to open {}", path.display()))?;
+    read_limited(file, path, len, max_bytes)
+}
+
+pub(super) fn check_read_size(
+    metadata: &fs::Metadata,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<usize> {
     if !metadata.is_file() {
         bail!("{} is not a regular file", path.display());
     }
@@ -42,12 +52,19 @@ pub(super) fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
             max_bytes
         );
     }
-    let mut file =
-        File::open(path).with_context(|| format!("unable to open {}", path.display()))?;
-    let capacity = usize::try_from(metadata.len())
-        .with_context(|| format!("{} is too large for this platform", path.display()))?;
+    usize::try_from(metadata.len())
+        .with_context(|| format!("{} is too large for this platform", path.display()))
+}
+
+pub(super) fn read_limited(
+    file: File,
+    path: &Path,
+    capacity: usize,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity(capacity);
-    file.read_to_end(&mut data)
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)
         .with_context(|| format!("unable to read {}", path.display()))?;
     if data.len() as u64 > max_bytes {
         bail!("{} grew beyond its maximum supported size", path.display());
@@ -113,11 +130,11 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<(
     })
 }
 
-pub(super) fn atomic_write_with(
+pub(super) fn atomic_write_with<T>(
     path: &Path,
     private: bool,
-    write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<()> {
+    write: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("persistent state path has no parent"))?;
@@ -133,7 +150,7 @@ pub(super) fn atomic_write_with(
         suffix
     ));
 
-    let write_result = (|| -> Result<()> {
+    let write_result = (|| -> Result<T> {
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -145,7 +162,7 @@ pub(super) fn atomic_write_with(
                 )
             })?;
         set_file_permissions(&file, private)?;
-        write(&mut file).with_context(|| {
+        let result = write(&mut file).with_context(|| {
             format!(
                 "unable to write temporary state file {}",
                 temporary.display()
@@ -165,7 +182,7 @@ pub(super) fn atomic_write_with(
             )
         })?;
         sync_parent_directory(parent)?;
-        Ok(())
+        Ok(result)
     })();
 
     if write_result.is_err() {
@@ -219,7 +236,7 @@ pub(super) fn atomic_replace(temporary: &Path, target: &Path) -> std::io::Result
 }
 
 #[cfg(unix)]
-pub(super) fn sync_parent_directory(parent: &Path) -> Result<()> {
+pub fn sync_parent_directory(parent: &Path) -> Result<()> {
     File::open(parent)
         .with_context(|| format!("unable to open state directory {}", parent.display()))?
         .sync_all()
@@ -228,6 +245,6 @@ pub(super) fn sync_parent_directory(parent: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-pub(super) const fn sync_parent_directory(_parent: &Path) -> Result<()> {
+pub const fn sync_parent_directory(_parent: &Path) -> Result<()> {
     Ok(())
 }

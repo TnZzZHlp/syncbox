@@ -12,7 +12,7 @@ pub struct LocalRoot {
     #[cfg(unix)]
     dir: File,
     #[cfg(windows)]
-    _dirs: Vec<File>,
+    dirs: Vec<File>,
 }
 
 impl LocalRoot {
@@ -29,7 +29,7 @@ impl LocalRoot {
             #[cfg(unix)]
             dir,
             #[cfg(windows)]
-            _dirs: dirs,
+            dirs,
         })
     }
 
@@ -39,7 +39,7 @@ impl LocalRoot {
         #[cfg(unix)]
         let file = unix::open_file(&self.dir, relative);
         #[cfg(windows)]
-        let file = windows::open_file(&self.path, relative);
+        let file = windows::open_file(&self.path, relative, false);
         let file = file.with_context(|| {
             format!(
                 "unable to safely open local file {}",
@@ -51,6 +51,18 @@ impl LocalRoot {
             "local path is not a regular file: {relative}"
         );
         Ok(file)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn directory_handle(&self) -> Option<&File> {
+        self.dirs.last()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_stable_file(&self, relative: &str) -> Result<File> {
+        validate_path(relative)?;
+        validate_manifest_path(relative)?;
+        windows::open_file(&self.path, relative, true)
     }
 }
 
@@ -113,16 +125,21 @@ mod windows {
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
-    fn open(path: &Path, directory: bool) -> Result<File> {
+    fn open(path: &Path, directory: bool, deny_write: bool) -> Result<File> {
         let flags = FILE_FLAG_OPEN_REPARSE_POINT
             | if directory {
                 FILE_FLAG_BACKUP_SEMANTICS
             } else {
                 0
             };
+        let share_mode = if deny_write {
+            FILE_SHARE_READ
+        } else {
+            FILE_SHARE_READ | FILE_SHARE_WRITE
+        };
         let file = OpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .share_mode(share_mode)
             .custom_flags(flags)
             .open(path)
             .with_context(|| format!("unable to open {}", path.display()))?;
@@ -137,18 +154,18 @@ mod windows {
     }
 
     pub(super) fn open_root(path: &Path) -> Result<Vec<File>> {
-        let parents: Vec<_> = path
+        let mut parents: Vec<_> = path
             .ancestors()
             .filter(|parent| parent.has_root())
             .collect();
+        parents.reverse();
         parents
             .into_iter()
-            .rev()
-            .map(|parent| open(parent, true))
+            .map(|parent| open(parent, true, false))
             .collect()
     }
 
-    pub(super) fn open_file(root: &Path, relative: &str) -> Result<File> {
+    pub(super) fn open_file(root: &Path, relative: &str, deny_write: bool) -> Result<File> {
         let mut path = root.to_path_buf();
         let mut parents = Vec::new();
         let mut parts = relative.split('/').peekable();
@@ -156,9 +173,11 @@ mod windows {
             super::validate_manifest_path(part)?;
             path.push(part);
             if parts.peek().is_some() {
-                parents.push(open(&path, true)?);
+                parents.push(open(&path, true, false)?);
             }
         }
-        open(&path, false)
+        let file = open(&path, false, deny_write);
+        drop(parents);
+        file
     }
 }

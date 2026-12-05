@@ -9,3 +9,5 @@ use super::*;
 
 mod atomic;
 mod registry;
+#[cfg(unix)]
+mod scan_cache;

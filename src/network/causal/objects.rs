@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, File},
     io::ErrorKind,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -90,6 +90,31 @@ impl ObjectChecks {
         result?;
         after?;
         Ok(valid)
+    }
+
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
+    pub(super) fn write_verified(
+        &self,
+        share: &ActiveShare,
+        hash: &str,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let (file, before) = share.paths.write_object(share.share_id, hash, |output| {
+                write(output)?;
+                Ok((output.try_clone()?, FileStamp::new(&output.metadata()?)))
+            })?;
+            let after = FileStamp::new(&file.metadata()?);
+            if let Some((before, after)) = before.zip(after)
+                && before.matches_after_rename(&after)
+            {
+                self.record(hash, true, Some(after))?;
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        share.paths.write_object(share.share_id, hash, write)
     }
 
     fn record(&self, hash: &str, valid: bool, stamp: Option<FileStamp>) -> Result<()> {

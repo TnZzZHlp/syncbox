@@ -25,7 +25,8 @@ pub(in crate::network) fn migrate(
     ensure_directory_isolated_from_data_root(paths, &config_directory(config)?)?;
     let source = LocalRoot::open(root)?;
     let now = current_time_ms();
-    let live = scan_live_manifest(root, share_id, &endpoint, now, &mut ScanHashes::default())?;
+    let mut hashes = ScanHashes::default();
+    let live = scan_live_manifest(root, share_id, &endpoint, now, &mut hashes)?;
     paths.prepare_migration_objects(share_id)?;
     let mut imported = 0;
     for (path, entry) in &live.entries {
@@ -81,6 +82,8 @@ pub(in crate::network) fn migrate(
     config.managed = false;
     config.initial_sync_complete = owner;
     paths.commit_causal_migration(config, &store, &projection)?;
+    #[cfg(any(unix, windows))]
+    paths.save_scan_hashes(share_id, &mut hashes);
     let role = if owner { "owner" } else { "joiner" };
     info!(%share_id, role, imported_objects = imported, "migrated legacy share to causal synchronization");
     Ok(())

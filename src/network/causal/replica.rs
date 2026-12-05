@@ -86,10 +86,16 @@ fn recover_verified(
     Ok(())
 }
 
-pub(super) fn scan(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<usize> {
+#[derive(Default)]
+pub(in crate::network) struct ScanOutcome {
+    pub changes: usize,
+    pub unchanged_files: Option<usize>,
+}
+
+pub(super) fn scan(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<ScanOutcome> {
     recover(share, store)?;
     if !store.ready {
-        return Ok(0);
+        return Ok(ScanOutcome::default());
     }
     let root = share.local_root()?;
     let projection = store.state.project(share.local_endpoint_id);
@@ -132,7 +138,12 @@ pub(super) fn scan(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<
             status.pending_updates = changes;
         }
     })?;
-    Ok(changes)
+    #[cfg(any(unix, windows))]
+    super::persist_scan_hashes(share)?;
+    Ok(ScanOutcome {
+        changes,
+        unchanged_files: (changes == 0).then_some(projection.manifest.entries.len()),
+    })
 }
 
 pub(super) fn bootstrap_migration(share: &Arc<ActiveShare>) -> Result<()> {
@@ -150,7 +161,10 @@ pub(super) fn bootstrap_migration(share: &Arc<ActiveShare>) -> Result<()> {
     }
     store.ready = true;
     store.migration_pending = false;
-    commit(share, &mut store, actual, observed)
+    commit(share, &mut store, actual, observed)?;
+    #[cfg(any(unix, windows))]
+    super::persist_scan_hashes(share)?;
+    Ok(())
 }
 
 pub(super) fn check_writer(store: &CausalStore, remote: &State) -> Result<()> {
@@ -352,9 +366,11 @@ fn capture_object(
         && !share.causal_object_checks.has(share, sha256, *size)?
     {
         let input = LocalRoot::open(root)?.open_file(path)?;
-        share.paths.write_object(share.share_id, sha256, |output| {
-            copy_verified(input, output, *size, sha256)
-        })?;
+        share
+            .causal_object_checks
+            .write_verified(share, sha256, |output| {
+                copy_verified(input, output, *size, sha256)
+            })?;
     }
     Ok(())
 }

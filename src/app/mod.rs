@@ -87,12 +87,13 @@ impl App {
         let share_identity = self.new_unused_share_identity()?;
         let now_ms = current_time_ms();
         let name = determine_share_name(&local_directory, requested_name)?;
+        let mut hashes = ScanHashes::default();
         let manifest = scan_live_manifest(
             &local_directory,
             share_identity.share_id,
             &endpoint_id,
             now_ms,
-            &mut ScanHashes::default(),
+            &mut hashes,
         )?;
 
         let config = ShareConfig {
@@ -113,6 +114,8 @@ impl App {
         runtime.pending_updates = manifest.entry_count();
         self.paths
             .create_share_state(&config, &manifest, &peers, &runtime)?;
+        #[cfg(any(unix, windows))]
+        self.paths.save_scan_hashes(config.share_id, &mut hashes);
 
         let ticket = ShareTicket::new(
             share_identity.share_id,

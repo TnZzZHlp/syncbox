@@ -8,7 +8,7 @@ use crate::types::{HlcTimestamp, ShareId};
 
 use super::{
     DirectoryEntry, MAX_MANIFEST_ENTRIES, Manifest, ManifestEntry, SymlinkEntry,
-    model::{validate_permissions, validate_symlink_target},
+    model::{validate_file_hash, validate_permissions, validate_symlink_target},
 };
 
 const MAX_WRITERS: usize = 4096;
@@ -264,7 +264,7 @@ impl Value {
                 permissions,
                 ..
             } => {
-                crate::types::ShareId::parse(sha256)?;
+                validate_file_hash(sha256)?;
                 validate_permissions(*permissions)
             }
             Self::Directory { permissions } => validate_permissions(*permissions),

@@ -171,17 +171,21 @@ pub struct ManifestEntry {
 
 impl ManifestEntry {
     pub fn validate(&self) -> Result<()> {
-        if self.sha256.len() != 64
-            || !self
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            bail!("manifest file hash must be 64 lowercase hexadecimal characters");
-        }
+        validate_file_hash(&self.sha256)?;
         validate_permissions(self.permissions)?;
         validate_timestamp(&self.version)
     }
+}
+
+pub(super) fn validate_file_hash(hash: &str) -> Result<()> {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        bail!("manifest file hash must be 64 lowercase hexadecimal characters");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

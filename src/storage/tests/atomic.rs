@@ -16,7 +16,7 @@ fn failed_streamed_state_write_preserves_the_previous_value() {
     let temporary = TempDir::new().unwrap();
     let path = temporary.path().join("state.json");
     atomic_write(&path, b"previous", true).unwrap();
-    let result = atomic_write_with(&path, true, |file| {
+    let result: Result<()> = atomic_write_with(&path, true, |file| {
         file.write_all(b"incomplete")?;
         bail!("interrupted serialization")
     });

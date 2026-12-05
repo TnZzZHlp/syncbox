@@ -18,10 +18,12 @@ mod local_file;
 mod model;
 mod path;
 mod scan;
+mod scan_cache;
 
 pub(crate) use local_file::LocalRoot;
 pub(crate) use path::relative_manifest_path;
-pub(crate) use scan::{ScanHashes, scan_live_manifest};
+pub(crate) use scan::scan_live_manifest;
+pub(crate) use scan_cache::ScanHashes;
 
 #[cfg(test)]
 pub(crate) use model::{MAX_CACHED_AUTHORS, VALID_AUTHORS, validate_timestamp};

@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use crate::{
     identity::DeviceIdentity,
     manifest::causal::Resolution,
-    storage::DataPaths,
+    storage::{CausalStore, DataPaths},
     types::{RuntimeState, ShareId, SyncHealth},
 };
 
@@ -159,47 +159,57 @@ pub fn load_registry(
 ) -> Result<ShareRegistry> {
     let mut shares = HashMap::new();
     let connections = Arc::new(ConnectionPool::default());
-    for share_id in share_ids {
-        let mut config = paths.load_config(*share_id)?;
-        if !config.causal {
-            causal::migrate(paths, &mut config, endpoint_id).map_err(|error| {
-                error.context(format!("unable to migrate legacy share {share_id}"))
-            })?;
-        }
-        paths.load_causal(*share_id)?;
-        paths.finish_causal_migration(*share_id)?;
-        shares.insert(
-            *share_id,
-            Arc::new(ActiveShare {
-                paths: paths.clone(),
-                share_id: *share_id,
-                config: Arc::new(RwLock::new(config)),
-                downloads: Arc::default(),
-                chunk_grants: Arc::default(),
-                #[cfg(test)]
-                chunk_path_reports: Arc::default(),
-                #[cfg(test)]
-                chunk_read_budget: Arc::default(),
-                operation_lock: Arc::new(Mutex::new(())),
-                causal_object_gate: Arc::new(tokio::sync::RwLock::new(())),
-                causal_objects_dirty: Arc::new(AtomicBool::new(true)),
-                causal_object_checks: Arc::default(),
-                causal_scan_hashes: Arc::default(),
-                runtime: Arc::new(std::sync::Mutex::new(ShareRuntime::default())),
-                manifest_generation: Arc::new(AtomicU64::new(0)),
-                network_generation: Arc::new(AtomicU64::new(0)),
-                peer_schedule: Arc::new(Mutex::new(HashMap::new())),
-                connections: Arc::clone(&connections),
-                scan_dirty: Arc::new(AtomicBool::new(true)),
-                watcher_active: Arc::new(AtomicBool::new(false)),
-                last_scan: Arc::new(Mutex::new(None)),
-                local_endpoint_id: endpoint_id,
-            }),
-        );
+    for &share_id in share_ids {
+        let (share, _) = load_share(paths, endpoint_id, share_id, Arc::clone(&connections))?;
+        shares.insert(share_id, share);
     }
     let shares = Arc::new(shares);
     connections.register_incoming_shares(Arc::downgrade(&shares));
     Ok(ShareRegistry { shares })
+}
+
+fn load_share(
+    paths: &DataPaths,
+    endpoint_id: EndpointId,
+    share_id: ShareId,
+    connections: Arc<ConnectionPool>,
+) -> Result<(Arc<ActiveShare>, CausalStore)> {
+    let mut config = paths.load_config(share_id)?;
+    if !config.causal {
+        causal::migrate(paths, &mut config, endpoint_id)
+            .map_err(|error| error.context(format!("unable to migrate legacy share {share_id}")))?;
+    }
+    let store = paths.load_causal(share_id)?;
+    paths.finish_causal_migration(share_id)?;
+    let share = Arc::new(ActiveShare {
+        paths: paths.clone(),
+        share_id,
+        config: Arc::new(RwLock::new(config)),
+        downloads: Arc::default(),
+        chunk_grants: Arc::default(),
+        #[cfg(test)]
+        chunk_path_reports: Arc::default(),
+        #[cfg(test)]
+        chunk_read_budget: Arc::default(),
+        operation_lock: Arc::new(Mutex::new(())),
+        causal_object_gate: Arc::new(tokio::sync::RwLock::new(())),
+        causal_objects_dirty: Arc::new(AtomicBool::new(true)),
+        causal_object_checks: Arc::default(),
+        #[cfg(any(unix, windows))]
+        causal_scan_hashes: Arc::new(std::sync::Mutex::new(paths.load_scan_hashes(share_id))),
+        #[cfg(not(any(unix, windows)))]
+        causal_scan_hashes: Arc::default(),
+        runtime: Arc::new(std::sync::Mutex::new(ShareRuntime::default())),
+        manifest_generation: Arc::new(AtomicU64::new(0)),
+        network_generation: Arc::new(AtomicU64::new(0)),
+        peer_schedule: Arc::new(Mutex::new(HashMap::new())),
+        connections,
+        scan_dirty: Arc::new(AtomicBool::new(true)),
+        watcher_active: Arc::new(AtomicBool::new(false)),
+        last_scan: Arc::new(Mutex::new(None)),
+        local_endpoint_id: endpoint_id,
+    });
+    Ok((share, store))
 }
 
 pub fn resolve_causal_offline(
@@ -221,10 +231,11 @@ pub fn scan_causal_offline(
     share_id: ShareId,
     endpoint: EndpointId,
 ) -> Result<(usize, usize)> {
-    let registry = load_registry(paths, endpoint, &[share_id])?;
-    let share = registry
-        .get(share_id)
-        .ok_or_else(|| anyhow::anyhow!("unknown share"))?;
-    let changed = causal::scan_locked(&share)?;
-    Ok((changed, paths.load_manifest(share_id)?.entries.len()))
+    let (share, mut store) = load_share(paths, endpoint, share_id, Arc::default())?;
+    let outcome = causal::scan_loaded(&share, &mut store)?;
+    let files = match outcome.unchanged_files {
+        Some(files) => files,
+        None => paths.load_manifest(share_id)?.entries.len(),
+    };
+    Ok((outcome.changes, files))
 }

@@ -202,17 +202,18 @@ impl DataPaths {
         Ok(read == size && hex::encode(digest.finalize()) == hash)
     }
 
-    pub(crate) fn write_object(
+    pub(crate) fn write_object<T>(
         &self,
         share: ShareId,
         hash: &str,
-        write: impl FnOnce(&mut File) -> Result<()>,
-    ) -> Result<()> {
+        write: impl FnOnce(&mut File) -> Result<T>,
+    ) -> Result<T> {
         atomic_write_with(&self.object_path(share, hash)?, true, write)
     }
 
     pub(crate) fn prune_objects(&self, share: ShareId, keep: &BTreeMap<&str, u64>) -> Result<()> {
         let root = self.object_root(share);
+        let mut removed = false;
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -220,19 +221,19 @@ impl DataPaths {
                 && entry.file_type()?.is_file()
             {
                 fs::remove_file(entry.path())?;
+                removed = true;
             }
         }
-        sync_parent_directory(&root)
+        if removed {
+            sync_parent_directory(&root)?;
+        }
+        Ok(())
     }
 }
 
 pub(super) fn prepare(root: &Path, share: ShareId, ready: bool) -> Result<()> {
     create_secure_dir(&root.join("objects"))?;
     CausalStore::new(share, ready).write_to(share, &root.join("causal.json"))
-}
-
-pub fn flush_directory(path: &Path) -> Result<()> {
-    sync_parent_directory(path)
 }
 
 pub fn replace_materialized(staged: &Path, target: &Path) -> Result<()> {
