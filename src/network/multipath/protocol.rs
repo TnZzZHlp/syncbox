@@ -138,6 +138,7 @@ pub(in crate::network) async fn serve_chunk_stream(
 ) -> Result<()> {
     share.chunk_grants.get(id, peer)?;
     write_json(send, &ChunkDataResponse::Ack, RESPONSE_BYTES).await?;
+    let mut data = Vec::new();
     let mut first = [0];
     while recv.read(&mut first).await? != 0 {
         let request = frame::read_json(
@@ -160,7 +161,7 @@ pub(in crate::network) async fn serve_chunk_stream(
                     budget.acquire().await?.forget();
                 }
             }
-            let data = read_source(&batch.root, file, key)?;
+            read_source(&batch.root, file, key, &mut data)?;
             write_json(
                 send,
                 &ChunkDataResponse::Data { length: key.length },
@@ -298,7 +299,7 @@ fn range(file: &TransferFile, key: ChunkKey) -> Range {
     }
 }
 
-fn read_source(root: &Path, file: &TransferFile, key: ChunkKey) -> Result<Vec<u8>> {
+fn read_source(root: &Path, file: &TransferFile, key: ChunkKey, data: &mut Vec<u8>) -> Result<()> {
     run_blocking(|| {
         let path = safe_local_path(root, &file.path)?;
         let metadata = std::fs::symlink_metadata(&path)?;
@@ -308,13 +309,13 @@ fn read_source(root: &Path, file: &TransferFile, key: ChunkKey) -> Result<Vec<u8
         );
         let mut source = File::open(&path)?;
         source.seek(SeekFrom::Start(key.offset))?;
-        let mut data = vec![0; key.length as usize];
-        source.read_exact(&mut data)?;
+        data.resize(key.length as usize, 0);
+        source.read_exact(data)?;
         let after = std::fs::symlink_metadata(path)?;
         ensure!(
             after.is_file() && after.len() == file.size,
             "chunk source changed during transfer"
         );
-        Ok(data)
+        Ok(())
     })
 }

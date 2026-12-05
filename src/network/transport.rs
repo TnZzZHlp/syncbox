@@ -15,7 +15,7 @@ use super::{
     MAX_INCOMING_HANDLERS, SYNCBOX_ALPN,
     connection_cache::{ConnectionCache, PeerSlot, StreamLease},
     diagnostics::trace_connection,
-    discovery::attach_local_discovery,
+    discovery::{DiscoveryMode, attach_local_discovery},
     incoming::{StreamLimits, handle_incoming},
     registry::WeakShares,
 };
@@ -153,6 +153,7 @@ impl ConnectionPool {
 
 pub(super) async fn bind_endpoint(
     secret_key: iroh::SecretKey,
+    discovery: DiscoveryMode,
 ) -> std::result::Result<Endpoint, iroh::endpoint::BindError> {
     let endpoint = Endpoint::builder(presets::N0)
         .clear_address_lookup()
@@ -175,6 +176,7 @@ pub(super) async fn bind_endpoint(
     attach_local_discovery(
         &endpoint,
         std::env::var_os("SYNCBOX_DISABLE_MDNS").is_none(),
+        discovery,
     );
     Ok(endpoint)
 }

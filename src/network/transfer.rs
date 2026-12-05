@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::Read as _,
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -8,7 +8,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use sha2::{Digest as _, Sha256};
 
-use super::{HASH_BUFFER_BYTES, state::ActiveShare, wire::TransferFile};
+use super::{
+    causal::{ContentMismatch, copy_verified},
+    state::ActiveShare,
+    wire::TransferFile,
+};
 
 pub fn partial_path(share: &Arc<ActiveShare>, manifest_path: &str, sha256: &str) -> PathBuf {
     let mut hasher = Sha256::new();
@@ -106,28 +110,23 @@ impl std::fmt::Display for PartialHashMismatch {
 
 impl std::error::Error for PartialHashMismatch {}
 
-pub fn verify_partial(path: &Path, file: &TransferFile, buffer: &mut Vec<u8>) -> Result<()> {
+pub(super) fn copy_partial(
+    path: &Path,
+    file: &TransferFile,
+    output: &mut impl Write,
+) -> Result<()> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("unable to inspect transfer partial {}", path.display()))?;
     if !metadata.is_file() || metadata.len() != file.size {
         bail!("transfer partial has an invalid size");
     }
-    let mut source = fs::File::open(path)
+    let source = fs::File::open(path)
         .with_context(|| format!("unable to open transfer partial {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    if buffer.len() < HASH_BUFFER_BYTES {
-        buffer.resize(HASH_BUFFER_BYTES, 0);
-    }
-    loop {
-        let count = source
-            .read(&mut buffer[..HASH_BUFFER_BYTES])
-            .with_context(|| format!("unable to read transfer partial {}", path.display()))?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    if hex::encode(hasher.finalize()) != file.sha256 {
+    let result = copy_verified(source, output, file.size, &file.sha256);
+    if result
+        .as_ref()
+        .is_err_and(anyhow::Error::is::<ContentMismatch>)
+    {
         fs::remove_file(path).with_context(|| {
             format!(
                 "transfer partial hash does not match its manifest for {}; unable to remove invalid transfer partial",
@@ -136,5 +135,5 @@ pub fn verify_partial(path: &Path, file: &TransferFile, buffer: &mut Vec<u8>) ->
         })?;
         return Err(PartialHashMismatch(file.path.clone()).into());
     }
-    Ok(())
+    result
 }

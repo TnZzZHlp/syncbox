@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -11,9 +11,8 @@ use anyhow::{Context, Result, ensure};
 use super::{
     super::{
         HASH_BUFFER_BYTES,
-        causal::copy_verified,
         state::ActiveShare,
-        transfer::{ensure_partial_file, partial_path, partial_size, verify_partial},
+        transfer::{copy_partial, ensure_partial_file, partial_path, partial_size},
         wire::{TransferFile, validate_transfer_file_shapes},
     },
     scheduler::ChunkKey,
@@ -23,7 +22,9 @@ pub(super) struct StagedFile {
     file: TransferFile,
     partial: PathBuf,
     prefix: u64,
-    scratch: Option<PathBuf>,
+    remaining: u64,
+    output: Option<File>,
+    scratch: Option<(PathBuf, File)>,
     ranges: BTreeMap<u64, u64>,
 }
 
@@ -37,11 +38,14 @@ impl StagedFile {
             "transfer partial no longer contains its resume prefix"
         );
         remove_stale_scratch(&partial.with_extension("ranges"))?;
-        ensure_partial_file(&partial, file.offset)?;
+        let mut output = ensure_partial_file(&partial, file.offset)?;
+        output.seek(SeekFrom::Start(file.offset))?;
         Ok(Self {
             prefix: file.offset,
+            remaining: file.size - file.offset,
             file,
             partial,
+            output: Some(output),
             scratch: None,
             ranges: BTreeMap::new(),
         })
@@ -49,6 +53,10 @@ impl StagedFile {
 
     pub(super) const fn complete(&self) -> bool {
         self.prefix == self.file.size
+    }
+
+    pub(super) const fn remaining(&self) -> u64 {
+        self.remaining
     }
 
     pub(super) fn write(&mut self, key: ChunkKey, data: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
@@ -67,48 +75,43 @@ impl StagedFile {
             return self.extend_prefix(buffer);
         }
         if key.offset == self.prefix {
-            let mut output = ensure_partial_file(&self.partial, self.prefix)?;
-            output.seek(SeekFrom::Start(self.prefix))?;
-            output.write_all(data)?;
+            self.output
+                .as_mut()
+                .expect("staging output is open")
+                .write_all(data)?;
             self.prefix = key.end();
         } else {
             self.write_ahead(key, data)?;
         }
+        self.remaining -= u64::from(key.length);
         self.extend_prefix(buffer)
     }
 
-    pub(super) fn verify(&self) -> Result<()> {
+    pub(super) fn install(mut self, share: &ActiveShare) -> Result<()> {
         ensure!(self.complete(), "transfer completed with missing chunks");
-        ensure_partial_file(&self.partial, self.prefix)?.sync_all()?;
-        verify_partial(&self.partial, &self.file, &mut Vec::new())
-    }
-
-    pub(super) fn install(self, share: &ActiveShare) -> Result<()> {
-        self.verify()?;
-        let input = File::open(&self.partial)?;
+        drop(self.output.take());
         share
-            .paths
-            .write_object(share.share_id, &self.file.sha256, |output| {
-                copy_verified(input, output, self.file.size, &self.file.sha256)
+            .causal_object_checks
+            .write_verified(share, &self.file.sha256, |output| {
+                copy_partial(&self.partial, &self.file, output)
             })?;
         fs::remove_file(&self.partial)?;
         Ok(())
     }
 
-    pub(super) fn discard(self) -> Result<()> {
+    pub(super) fn discard(mut self) -> Result<()> {
+        drop(self.output.take());
         fs::remove_file(&self.partial)?;
         Ok(())
     }
 
     fn write_ahead(&mut self, key: ChunkKey, data: &[u8]) -> Result<()> {
-        let mut scratch = if let Some(path) = &self.scratch {
-            open_scratch(path)?
-        } else {
+        if self.scratch.is_none() {
             let path = self.partial.with_extension("ranges");
             let file = ensure_partial_file(&path, 0)?;
-            self.scratch = Some(path);
-            file
-        };
+            self.scratch = Some((path, file));
+        }
+        let (_, scratch) = self.scratch.as_mut().expect("scratch file is open");
         scratch.seek(SeekFrom::Start(key.offset - self.file.offset))?;
         scratch.write_all(data)?;
         let mut start = key.offset;
@@ -133,14 +136,12 @@ impl StagedFile {
         let Some(&end) = self.ranges.get(&self.prefix) else {
             return Ok(());
         };
-        let mut input = open_scratch(
-            self.scratch
-                .as_deref()
-                .context("missing out-of-order staging file")?,
-        )?;
-        let mut output = ensure_partial_file(&self.partial, self.prefix)?;
+        let (_, input) = self
+            .scratch
+            .as_mut()
+            .context("missing out-of-order staging file")?;
+        let output = self.output.as_mut().expect("staging output is open");
         input.seek(SeekFrom::Start(self.prefix - self.file.offset))?;
-        output.seek(SeekFrom::Start(self.prefix))?;
         buffer.resize(HASH_BUFFER_BYTES, 0);
         let mut remaining = end - self.prefix;
         while remaining != 0 {
@@ -160,7 +161,8 @@ impl StagedFile {
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
-        if let Some(path) = &self.scratch {
+        if let Some((path, file)) = self.scratch.take() {
+            drop(file);
             let _ = fs::remove_file(path);
         }
     }
@@ -175,12 +177,4 @@ fn remove_stale_scratch(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).context("unable to inspect out-of-order staging file"),
     }
-}
-
-fn open_scratch(path: &Path) -> Result<File> {
-    ensure!(
-        fs::symlink_metadata(path)?.is_file(),
-        "out-of-order staging path is not a regular file"
-    );
-    Ok(OpenOptions::new().read(true).write(true).open(path)?)
 }

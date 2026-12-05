@@ -1,6 +1,9 @@
 use std::io;
 
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce, Tag, aead::AeadInOut as _};
+use chacha20poly1305::{
+    ChaCha20Poly1305, KeyInit as _, Nonce, Tag,
+    aead::{AeadInOut as _, inout::InOutBuf},
+};
 use zeroize::Zeroizing;
 
 mod recv;
@@ -45,12 +48,12 @@ impl RecordCipher {
         }
     }
 
-    fn seal(&mut self, header: Header, body: &mut [u8]) -> io::Result<Tag> {
+    fn seal(&mut self, header: Header, body: InOutBuf<'_, '_, u8>) -> io::Result<Tag> {
         self.check_sequence(header[0])?;
         let (nonce, aad) = self.parameters(header);
         let tag = self
             .cipher
-            .encrypt_inout_detached(&nonce, &aad, body.into())
+            .encrypt_inout_detached(&nonce, &aad, body)
             .map_err(|_| invalid("unable to encrypt sync record"))?;
         self.seq += 1;
         Ok(tag)

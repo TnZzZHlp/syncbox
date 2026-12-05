@@ -255,7 +255,8 @@ fn interrupted_out_of_order_staging_does_not_extend_resume_prefix() {
             &mut Vec::new(),
         )
         .unwrap();
-    writer.verify().unwrap();
+    assert!(writer.complete());
+    assert_eq!(writer.remaining(), 0);
     assert_eq!(fs::read(&partial).unwrap(), payload);
 }
 

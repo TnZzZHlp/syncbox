@@ -147,6 +147,24 @@ async fn exhausted_data_sequence_preserves_the_final_record() {
 }
 
 #[tokio::test]
+async fn batched_write_leaves_room_for_the_final_record() {
+    let mut cipher = crypto(Direction::ClientToServer);
+    cipher.seq = SEQ_LIMIT - 2;
+    let data = vec![0xa5; MAX_RECORD_PLAINTEXT + 1];
+    let mut send = PqSendStream::new(Vec::new(), cipher);
+    assert_eq!(send.write(&data).await.unwrap(), MAX_RECORD_PLAINTEXT);
+    assert!(send.write_all(&data[MAX_RECORD_PLAINTEXT..]).await.is_err());
+    send.shutdown().await.unwrap();
+
+    let mut cipher = crypto(Direction::ClientToServer);
+    cipher.seq = SEQ_LIMIT - 2;
+    let mut recv = PqRecvStream::new(send.inner_mut().as_slice(), cipher);
+    let mut actual = Vec::new();
+    recv.read_to_end(&mut actual).await.unwrap();
+    assert_eq!(actual, data[..MAX_RECORD_PLAINTEXT]);
+}
+
+#[tokio::test]
 async fn bytes_after_final_record_are_rejected() {
     let mut wire = encode(&[]).await;
     wire.push(0);

@@ -81,6 +81,11 @@ impl DownloadCoordinator {
     }
 
     pub(in crate::network) async fn drain(&self) {
+        self.drain_tasks().await;
+        let _drained = self.direct_paths.acquire_many(MAX_SHARE_DIRECT_PATHS).await;
+    }
+
+    pub(in crate::network) async fn drain_tasks(&self) {
         let commands = self
             .commands
             .lock()
@@ -89,7 +94,6 @@ impl DownloadCoordinator {
         if let Some(commands) = commands {
             commands.closed().await;
         }
-        let _drained = self.direct_paths.acquire_many(MAX_SHARE_DIRECT_PATHS).await;
     }
 }
 

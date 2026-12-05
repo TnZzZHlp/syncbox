@@ -44,6 +44,10 @@ pub(super) struct Transfers {
 }
 
 impl Transfers {
+    pub(super) fn is_idle(&self) -> bool {
+        self.dialing.is_empty() && self.receiving.is_empty() && self.closing.is_empty()
+    }
+
     pub(super) fn main(
         &mut self,
         source: SourceId,
@@ -118,13 +122,13 @@ impl Transfers {
         if let Some(dial) = self.pending.remove(&path) {
             dial.abort();
         }
-        if let Some(mut connection) = self.paths.remove(&path) {
+        if let Some(connection) = self.paths.remove(&path) {
             let stats = self.scheduler.stats(path);
             let completed = stats.completed;
             debug!(path_id = path, direct_addr = ?connection.addr(), chunks = completed, bytes_per_second = ?stats.bytes_per_second(), "chunk path summary");
             let canceled = self.scheduler.remove_path(path);
             self.cancel(canceled);
-            connection.trim_idle(0, &mut self.closing);
+            self.closing.spawn(connection.finish());
             return completed;
         }
         0
@@ -187,12 +191,6 @@ impl Transfers {
                 debug!(path_id = assignment.path, error = %format_args!("{error:#}"), "chunk attempt failed");
                 None
             }
-        }
-    }
-
-    pub(super) fn trim_idle(&mut self) {
-        for (&id, path) in &mut self.paths {
-            path.trim_idle(self.scheduler.stats(id).spare(), &mut self.closing);
         }
     }
 }

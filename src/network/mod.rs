@@ -64,7 +64,7 @@ use transport::bind_endpoint;
 
 pub const SYNCBOX_ALPN: &[u8] = b"syncbox/2";
 
-pub(crate) const HASH_BUFFER_BYTES: usize = 64 * 1024;
+pub(crate) const HASH_BUFFER_BYTES: usize = 256 * 1024;
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_INCOMING_HANDLERS: usize = 64;
 
@@ -103,7 +103,7 @@ pub async fn run(
         set_runtime_state(&share, RuntimeState::Starting, SyncHealth::Unknown, None)?;
     }
 
-    let endpoint = match bind_endpoint(identity.secret_key()).await {
+    let endpoint = match bind_endpoint(identity.secret_key(), discovery::DiscoveryMode::Run).await {
         Ok(endpoint) => {
             info!("Iroh endpoint started");
             endpoint

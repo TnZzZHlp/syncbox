@@ -23,7 +23,7 @@ fn valid_transfer_partial_resumes_and_survives_verification() {
         5
     );
     fs::write(&partial, bytes).unwrap();
-    verify_partial(&partial, &file, &mut Vec::new()).unwrap();
+    copy_partial(&partial, &file, &mut std::io::sink()).unwrap();
     assert!(partial.exists());
 }
 
@@ -46,7 +46,7 @@ fn invalid_transfer_partial_is_removed_after_hash_mismatch() {
     let partial = partial_path(&share, &file.path, &file.sha256);
     fs::write(&partial, b"corrupt!!!").unwrap();
 
-    let error = verify_partial(&partial, &file, &mut Vec::new()).unwrap_err();
+    let error = copy_partial(&partial, &file, &mut std::io::sink()).unwrap_err();
 
     assert!(format!("{error:#}").contains("file.txt"));
     assert!(!partial.exists());

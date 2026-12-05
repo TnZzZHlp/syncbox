@@ -93,7 +93,7 @@ impl ObjectChecks {
     }
 
     #[cfg_attr(not(unix), allow(clippy::unused_self))]
-    pub(super) fn write_verified(
+    pub(in crate::network) fn write_verified(
         &self,
         share: &ActiveShare,
         hash: &str,

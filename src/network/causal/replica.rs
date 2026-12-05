@@ -375,6 +375,10 @@ fn capture_object(
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("file changed while capturing content")]
+pub(in crate::network) struct ContentMismatch;
+
 pub(in crate::network) fn copy_verified(
     input: impl std::io::Read,
     output: &mut impl std::io::Write,
@@ -384,7 +388,8 @@ pub(in crate::network) fn copy_verified(
     let mut hash = Sha256::new();
     let mut remaining = size;
     let mut input = input.take(size.saturating_add(1));
-    let mut buffer = vec![0; crate::network::HASH_BUFFER_BYTES];
+    let buffer_len = size.clamp(1, crate::network::HASH_BUFFER_BYTES as u64);
+    let mut buffer = vec![0; usize::try_from(buffer_len)?];
     loop {
         let count = input.read(&mut buffer)?;
         if count == 0 {
@@ -399,9 +404,8 @@ pub(in crate::network) fn copy_verified(
         hash.update(&buffer[..count]);
         output.write_all(&buffer[..count])?;
     }
-    ensure!(
-        remaining == 0 && hex::encode(hash.finalize()) == expected,
-        "file changed while capturing content"
-    );
+    if remaining != 0 || hex::encode(hash.finalize()) != expected {
+        return Err(ContentMismatch.into());
+    }
     Ok(())
 }

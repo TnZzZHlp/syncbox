@@ -11,7 +11,8 @@ pub(super) type SourceId = usize;
 
 pub(super) const MULTIPATH_CHUNK_BYTES: u32 = 256 * 1024;
 const MAX_PREEMPT_ATTEMPTS: usize = 2;
-const MAX_WINDOW: u32 = 6;
+const MIN_WINDOW: u32 = 4;
+const MAX_WINDOW: u32 = 8;
 const FAILURE_LIMIT: u32 = 3;
 const ALPHA: f64 = 0.35;
 
@@ -131,7 +132,7 @@ impl PathStats {
         self.bps = Some(bps);
         self.rtt = Some(rtt);
         let estimated_bdp = bps * rtt;
-        self.window = (2..MAX_WINDOW)
+        self.window = (MIN_WINDOW..MAX_WINDOW)
             .find(|&window| estimated_bdp <= f64::from((window - 1) * MULTIPATH_CHUNK_BYTES))
             .unwrap_or(MAX_WINDOW);
     }

@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires local multicast networking"]
 async fn local_discovery_synchronizes_without_external_lookup() {
-    use crate::network::discovery::attach_local_discovery;
+    use crate::network::discovery::{DiscoveryMode, attach_local_discovery};
     use iroh::endpoint::presets;
 
     let client = Endpoint::builder(presets::Minimal)
@@ -16,8 +16,8 @@ async fn local_discovery_synchronizes_without_external_lookup() {
         .bind()
         .await
         .unwrap();
-    assert!(attach_local_discovery(&client, true));
-    assert!(attach_local_discovery(&server, true));
+    assert!(attach_local_discovery(&client, true, DiscoveryMode::Join));
+    assert!(attach_local_discovery(&server, true, DiscoveryMode::Run));
     let temporary = TempDir::new().unwrap();
     let client_root = temporary.path().join("client").join("shared");
     let server_root = temporary.path().join("server").join("shared");

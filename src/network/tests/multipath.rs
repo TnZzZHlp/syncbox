@@ -59,6 +59,20 @@ async fn causal_object_exchange_uses_multiple_paths() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_download_uses_only_the_control_connection() {
+    let peers = Peers::new().await;
+    let owner = &peers.shares[0];
+    fs::write(owner.local_root().unwrap().join("tiny"), b"content").unwrap();
+    scan_locked(owner).unwrap();
+    let joiner = &peers.shares[1];
+    joiner.chunk_path_reports.lock().unwrap().clear();
+    peers.sync().await.unwrap();
+    joiner.downloads.drain_tasks().await;
+    assert_eq!(*joiner.chunk_path_reports.lock().unwrap(), [vec![1]]);
+    peers.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupt_resume_is_not_installed_and_can_be_retried() {
     let peers = Peers::new().await;
     let [owner, joiner] = &peers.shares;

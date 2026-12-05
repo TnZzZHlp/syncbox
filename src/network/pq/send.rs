@@ -4,16 +4,22 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use chacha20poly1305::aead::inout::InOutBuf;
 use tokio::io::AsyncWrite;
 use zeroize::Zeroizing;
 
-use super::{DATA, FINAL, HEADER_LEN, MAX_RECORD_PLAINTEXT, RecordCipher, invalid};
+use super::{
+    DATA, FINAL, HEADER_LEN, MAX_RECORD_PLAINTEXT, RecordCipher, SEQ_LIMIT, TAG_LEN, invalid,
+};
+
+const MAX_WRITE_RECORDS: usize = 4;
 
 pub(in crate::network) struct PqSendStream<W> {
     inner: W,
     crypto: RecordCipher,
     record: Zeroizing<Vec<u8>>,
     written: usize,
+    queued: usize,
     state: State,
 }
 
@@ -32,6 +38,7 @@ impl<W> PqSendStream<W> {
             crypto,
             record: Zeroizing::new(Vec::new()),
             written: 0,
+            queued: 0,
             state: State::Writing,
         }
     }
@@ -49,23 +56,33 @@ impl<W> PqSendStream<W> {
         };
         let [hi, lo] = len.to_be_bytes();
         let header = [flag, hi, lo];
-        self.record.extend_from_slice(&header);
-        self.record.extend_from_slice(bytes);
-        match self.crypto.seal(header, &mut self.record[HEADER_LEN..]) {
-            Ok(tag) => self.record.extend_from_slice(&tag),
+        let start = self.queued + HEADER_LEN;
+        let end = start + bytes.len();
+        let next = end + TAG_LEN;
+        if next > self.record.len() {
+            self.record.resize(next, 0);
+        }
+        self.record[self.queued..start].copy_from_slice(&header);
+        let body = InOutBuf::new(bytes, &mut self.record[start..end])
+            .expect("record plaintext and ciphertext lengths match");
+        match self.crypto.seal(header, body) {
+            Ok(tag) => self.record[end..next].copy_from_slice(&tag),
             Err(error) => {
                 self.state = State::Failed;
                 return Err(error);
             }
         }
+        self.queued = next;
         Ok(())
     }
 }
 
 impl<W: AsyncWrite + Unpin> PqSendStream<W> {
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.written < self.record.len() {
-            match ready!(Pin::new(&mut self.inner).poll_write(cx, &self.record[self.written..])) {
+        while self.written < self.queued {
+            match ready!(
+                Pin::new(&mut self.inner).poll_write(cx, &self.record[self.written..self.queued])
+            ) {
                 Ok(0) => {
                     self.state = State::Failed;
                     return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
@@ -77,7 +94,7 @@ impl<W: AsyncWrite + Unpin> PqSendStream<W> {
                 }
             }
         }
-        self.record.clear();
+        self.queued = 0;
         self.written = 0;
         Poll::Ready(Ok(()))
     }
@@ -97,8 +114,14 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for PqSendStream<W> {
             return Poll::Ready(Ok(0));
         }
         ready!(this.poll_drain(cx))?;
-        let count = bytes.len().min(MAX_RECORD_PLAINTEXT);
-        this.queue(DATA, &bytes[..count])?;
+        this.crypto.check_sequence(DATA)?;
+        let available = (SEQ_LIMIT - 1 - this.crypto.seq).min(MAX_WRITE_RECORDS as u64);
+        let count = bytes
+            .len()
+            .min(usize::try_from(available).expect("bounded record count") * MAX_RECORD_PLAINTEXT);
+        for record in bytes[..count].chunks(MAX_RECORD_PLAINTEXT) {
+            this.queue(DATA, record)?;
+        }
         if let Poll::Ready(result) = this.poll_drain(cx) {
             result?;
         }

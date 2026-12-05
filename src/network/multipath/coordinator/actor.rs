@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow};
 use iroh::{Endpoint, EndpointId, endpoint::Connection};
 use tokio::{
     sync::{mpsc, oneshot},
-    task::{Id, JoinSet},
+    task::{Id, JoinError, JoinSet},
     time::MissedTickBehavior,
 };
 use tracing::{debug, warn};
@@ -25,14 +25,16 @@ use crate::{
 
 use super::super::{
     objects::{ObjectState, Objects},
-    paths::{MAX_DIRECT_PATHS, direct_candidates},
+    paths::direct_candidates,
     scheduler::{Assignment, ObjectId, PathId, SourceId},
     staging::StagedFile,
-    transfers::{ChunkResult, Dial, Transfers},
+    transfers::{AttemptResult, ChunkResult, Dial, Transfers},
 };
 use super::{BatchId, Command, FreshGrantRequired};
 
 const MAX_ACTIVE_OBJECTS: usize = 16;
+const MIN_DIRECT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_READY_CHUNKS: usize = 8;
 
 struct Batch {
     peer: EndpointId,
@@ -83,10 +85,7 @@ pub(super) async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        if actor.batches.is_empty()
-            && actor.verifying.is_empty()
-            && actor.transfers.closing.is_empty()
-        {
+        if actor.batches.is_empty() && actor.verifying.is_empty() && actor.transfers.is_idle() {
             let mut sender = actor
                 .share
                 .downloads
@@ -120,16 +119,7 @@ pub(super) async fn run(
                 }
                 true
             }
-            Some(result) = actor.transfers.receiving.join_next() => {
-                match result {
-                    Ok((assignment, result)) => actor.receive(assignment, result),
-                    Err(error) if !error.is_cancelled() => {
-                        actor.fail_all(&error.to_string());
-                        true
-                    }
-                    Err(_) => false,
-                }
-            }
+            Some(result) = actor.transfers.receiving.join_next() => actor.receive_ready(result),
             Some(result) = actor.verifying.join_next_with_id() => {
                 let (id, result) = match result {
                     Ok((id, result)) => (id, result),
@@ -219,7 +209,7 @@ impl Actor {
                         return;
                     }
                 };
-                let addresses = direct_candidates(&connection, &addresses).collect();
+                let addresses = direct_candidates(&self.endpoint, &connection, &addresses);
                 let download = self.share.download_counter(planned.peer);
                 let main = self.transfers.main(id, &self.endpoint, connection.clone());
                 planned.source = Some(PeerSource {
@@ -367,39 +357,33 @@ impl Actor {
                 .iter()
                 .filter_map(|(&id, batch)| {
                     let source = batch.source.as_ref()?;
-                    let count = source
-                        .paths
-                        .iter()
-                        .filter(|&&path| path != source.main)
-                        .count();
-                    if count >= MAX_DIRECT_PATHS
-                        || source.addresses.is_empty()
-                        || !batch.files.iter().any(|(object, grant)| {
-                            let task = &self.objects.tasks[object];
-                            matches!(
-                                task.state,
-                                ObjectState::Queued | ObjectState::Downloading(_)
-                            ) && !task.excluded(batch.peer)
-                                && task.file.offset == grant.offset
-                        })
+                    if source.addresses.is_empty()
+                        || source.paths.iter().any(|&path| path != source.main)
                     {
                         return None;
                     }
-                    let speed = self.speed(id);
-                    if count != 0 && speed == 0 {
-                        return None;
+                    let mut remaining = 0_u64;
+                    let minimum = if source.paths.is_empty() {
+                        1
+                    } else {
+                        MIN_DIRECT_BYTES
+                    };
+                    for (object, grant) in &batch.files {
+                        let task = &self.objects.tasks[object];
+                        if task.excluded(batch.peer) || task.file.offset != grant.offset {
+                            continue;
+                        }
+                        let bytes = match &task.state {
+                            ObjectState::Queued => grant.size - grant.offset,
+                            ObjectState::Downloading(staged) => staged.remaining(),
+                            _ => continue,
+                        };
+                        remaining = remaining.saturating_add(bytes);
+                        if remaining >= minimum {
+                            return Some(((source.failures, Reverse(self.speed(id)), id), id));
+                        }
                     }
-                    Some((
-                        (
-                            count != 0,
-                            source.failures,
-                            speed != 0,
-                            Reverse(speed),
-                            count,
-                            id,
-                        ),
-                        id,
-                    ))
+                    None
                 })
                 .min_by_key(|&(priority, _)| priority)
                 .map(|(_, id)| id);
@@ -597,7 +581,30 @@ impl Actor {
                 break;
             }
         }
-        self.transfers.trim_idle();
+    }
+
+    fn receive_ready(&mut self, first: Result<AttemptResult, JoinError>) -> bool {
+        run_blocking(|| {
+            let mut reconcile = self.receive_result(first);
+            for _ in 1..MAX_READY_CHUNKS {
+                let Some(result) = self.transfers.receiving.try_join_next() else {
+                    break;
+                };
+                reconcile |= self.receive_result(result);
+            }
+            reconcile
+        })
+    }
+
+    fn receive_result(&mut self, result: Result<AttemptResult, JoinError>) -> bool {
+        match result {
+            Ok((assignment, result)) => self.receive(assignment, result),
+            Err(error) if !error.is_cancelled() => {
+                self.fail_all(&error.to_string());
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     fn receive(&mut self, assignment: Assignment, result: Result<ChunkResult>) -> bool {
@@ -618,7 +625,7 @@ impl Actor {
         let ObjectState::Downloading(staged) = &mut task.state else {
             return false;
         };
-        if let Err(error) = run_blocking(|| staged.write(assignment.key, &data, &mut self.buffer)) {
+        if let Err(error) = staged.write(assignment.key, &data, &mut self.buffer) {
             task.state = ObjectState::Failed(format!("{error:#}").into());
             self.remove_work(id);
             return true;
@@ -662,13 +669,12 @@ impl Actor {
             task.state = ObjectState::Completed;
             return;
         };
-        let message: Arc<str> = format!("{error:#}").into();
-        if !error.is::<PartialHashMismatch>() {
-            task.state = ObjectState::Failed(message);
+        let Some(mismatch) = error.downcast_ref::<PartialHashMismatch>() else {
+            task.state = ObjectState::Failed(format!("{error:#}").into());
             return;
-        }
+        };
         let contributors = task.contributors.len();
-        let bad = task.retry_corrupt(message);
+        let bad = task.retry_corrupt(mismatch.to_string().into());
         if matches!(task.state, ObjectState::Failed(_)) {
             return;
         }

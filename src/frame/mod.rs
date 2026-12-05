@@ -9,17 +9,18 @@ pub async fn write_json<W: AsyncWrite + Unpin, T: Serialize + Sync>(
     value: &T,
     limit: usize,
 ) -> Result<()> {
-    let payload = serde_json::to_vec(value).context("unable to serialize sync protocol message")?;
-    if payload.len() > limit {
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut frame, value)
+        .context("unable to serialize sync protocol message")?;
+    let length = frame.len() - 4;
+    if length > limit {
         bail!("sync protocol message exceeds its maximum size");
     }
-    let length = u32::try_from(payload.len()).context("sync protocol message is too large")?;
+    let length = u32::try_from(length).context("sync protocol message is too large")?;
+    frame[..4].copy_from_slice(&length.to_be_bytes());
     writer
-        .write_all(&length.to_be_bytes())
-        .await
-        .context("unable to write sync protocol frame length")?;
-    writer
-        .write_all(&payload)
+        .write_all(&frame)
         .await
         .context("unable to write sync protocol frame")?;
     Ok(())

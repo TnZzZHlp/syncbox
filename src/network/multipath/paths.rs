@@ -1,6 +1,6 @@
 use std::{
-    collections::HashSet,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    collections::{HashMap, HashSet, VecDeque},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -20,8 +20,8 @@ use super::{
 };
 
 const MAX_DIRECT_ADDRS: usize = 16;
-pub(super) const MAX_DIRECT_PATHS: usize = 6;
 const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+const LAN_RTT: Duration = Duration::from_millis(5);
 
 pub(in crate::network) fn validate_direct_addrs(addrs: &[SocketAddr]) -> Result<()> {
     ensure!(addrs.len() <= MAX_DIRECT_ADDRS, "too many direct addresses");
@@ -47,16 +47,54 @@ pub(in crate::network) fn direct_addrs(endpoint: &Endpoint) -> Vec<SocketAddr> {
 }
 
 pub(super) fn direct_candidates(
+    endpoint: &Endpoint,
     main: &Connection,
     addrs: &[SocketAddr],
-) -> impl Iterator<Item = SocketAddr> {
-    let main_addr = (main.paths().len() == 1)
-        .then(|| selected_addr(main))
-        .flatten();
+) -> VecDeque<SocketAddr> {
+    let snapshot = main.paths();
+    let measured = snapshot
+        .iter()
+        .filter_map(|path| match path.remote_addr() {
+            TransportAddr::Ip(addr) => Some((*addr, (path.rtt(), !path.is_selected()))),
+            _ => None,
+        })
+        .collect();
+    let local = endpoint.addr().ip_addrs().copied().collect::<Vec<_>>();
+    rank_candidates(&local, &measured, addrs)
+}
+
+fn rank_candidates(
+    local: &[SocketAddr],
+    measured: &HashMap<SocketAddr, (Duration, bool)>,
+    advertised: &[SocketAddr],
+) -> VecDeque<SocketAddr> {
     let mut seen = HashSet::new();
-    addrs.iter().copied().filter(move |addr| {
-        (cfg!(test) || !addr.ip().is_loopback()) && main_addr != Some(*addr) && seen.insert(*addr)
-    })
+    let mut candidates: Vec<_> = advertised
+        .iter()
+        .chain(measured.keys())
+        .copied()
+        .filter(|addr| usable_addr(addr) && (cfg!(test) || !addr.ip().is_loopback()))
+        .filter(|&addr| seen.insert(addr))
+        .collect();
+    candidates.sort_unstable_by_key(|addr| {
+        let (rank, rtt, secondary) = match measured.get(addr).copied() {
+            Some((rtt, secondary)) => (if rtt <= LAN_RTT { 0 } else { 2 }, rtt, secondary),
+            None if local.iter().any(|own| same_lan(own.ip(), addr.ip())) => {
+                (1, Duration::MAX, true)
+            }
+            None => (3, Duration::MAX, true),
+        };
+        (rank, rtt, secondary, *addr)
+    });
+    candidates.into()
+}
+
+fn same_lan(left: IpAddr, right: IpAddr) -> bool {
+    match (left.to_canonical(), right.to_canonical()) {
+        (IpAddr::V4(left), IpAddr::V4(right)) => left.octets()[..3] == right.octets()[..3],
+        (IpAddr::V6(left), IpAddr::V6(right)) => left.octets()[..8] == right.octets()[..8],
+        _ => false,
+    }
 }
 
 pub(super) async fn dial(
@@ -132,11 +170,12 @@ impl Path {
         self.direct.as_ref().map(|direct| direct.addr)
     }
 
-    pub(super) fn trim_idle(&mut self, limit: usize, closing: &mut JoinSet<()>) {
-        while self.idle.len() > limit {
-            let stream = self.idle.pop().expect("idle stream is available");
+    pub(super) async fn finish(mut self) {
+        let mut closing = JoinSet::new();
+        for stream in self.idle.drain(..) {
             closing.spawn(stream.finish());
         }
+        while closing.join_next().await.is_some() {}
     }
 }
 
@@ -200,4 +239,25 @@ pub(super) fn rtt(connection: &Connection) -> Duration {
         .iter()
         .find(IrohPath::is_selected)
         .map_or(Duration::ZERO, |path| path.rtt())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_candidates_rank_ahead_of_the_slower_selected_path() {
+        let local = ["192.168.2.51:5000".parse().unwrap()];
+        let lan = "192.168.2.10:5000".parse().unwrap();
+        let alternate = "192.168.2.10:5001".parse().unwrap();
+        let overlay = "192.168.255.163:5000".parse().unwrap();
+        let measured = HashMap::from([
+            (overlay, (Duration::from_millis(20), false)),
+            (lan, (Duration::from_micros(400), true)),
+        ]);
+        assert_eq!(
+            rank_candidates(&local, &measured, &[overlay, lan, alternate]),
+            [lan, alternate, overlay]
+        );
+    }
 }

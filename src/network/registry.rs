@@ -4,11 +4,15 @@ use std::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64},
     },
+    time::Duration,
 };
 
 use anyhow::Result;
 use iroh::EndpointId;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::{Instant, timeout_at},
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -20,12 +24,15 @@ use crate::{
 
 use super::{
     causal,
+    discovery::DiscoveryMode,
     lifecycle::heartbeat_loop,
     peer_sessions::sync_known_peers,
     scheduling::{MAX_CONCURRENT_PEERS, initial_sync_status},
     state::{ActiveShare, ShareRuntime, set_runtime_state, set_stopped},
     transport::{ConnectionPool, bind_endpoint},
 };
+
+const CLOSE_NOTIFICATION_GRACE: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 pub struct ShareRegistry {
@@ -77,7 +84,7 @@ pub async fn attempt_initial_sync(
         SyncHealth::Pending,
         None,
     )?;
-    let endpoint = match bind_endpoint(identity.secret_key()).await {
+    let endpoint = match bind_endpoint(identity.secret_key(), DiscoveryMode::Join).await {
         Ok(endpoint) => endpoint,
         Err(error) => {
             warn!(
@@ -97,11 +104,15 @@ pub async fn attempt_initial_sync(
         result = sync_known_peers(&endpoint, &share, &permits) => result,
         () = heartbeat_loop(&registry) => unreachable!("heartbeat loop returned"),
     };
-    endpoint.close().await;
+    share.downloads.drain_tasks().await;
+    let close_deadline = Instant::now() + CLOSE_NOTIFICATION_GRACE;
+    let close_started = endpoint.closed();
+    let mut closing = tokio::spawn(async move { endpoint.close().await });
+    close_started.await;
     if let Err(error) = accept_task.await {
         warn!(%error, "initial synchronization chunk accept loop failed");
     }
-    share.downloads.drain().await;
+    let _ = timeout_at(close_deadline, &mut closing).await;
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => return Err(cleanup_initial_sync_error(&share, error)),
