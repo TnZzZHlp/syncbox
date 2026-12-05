@@ -18,7 +18,7 @@ const FILE_SYSTEM_NAME_LEN: u32 = 16;
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::manifest) struct ScanStamp {
+pub(crate) struct ScanStamp {
     size: u64,
     modified: i64,
     changed: i64,

@@ -342,7 +342,13 @@ impl Peers<2> {
                 config["initial_peers"] = serde_json::json!([retired]);
             }
             fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
-            fs::remove_file(paths.share_dir(share_id).join("causal.json")).unwrap();
+            let manifest = paths.load_manifest(share_id).unwrap();
+            fs::write(
+                paths.share_dir(share_id).join("manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            fs::remove_file(paths.share_database(share_id)).unwrap();
             fs::remove_dir_all(paths.share_dir(share_id).join("objects")).unwrap();
         }
         Self::start(temp, share_id).await

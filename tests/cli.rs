@@ -3,7 +3,10 @@ use std::fs;
 use assert_cmd::Command;
 use predicates::str::contains;
 use serde_json::{Value, json};
-use syncbox::types::{FORMAT_VERSION, ShareId};
+use syncbox::{
+    manifest::Manifest,
+    types::{FORMAT_VERSION, ShareId},
+};
 use tempfile::TempDir;
 
 fn syncbox() -> Command {
@@ -95,9 +98,11 @@ fn run_upgrades_managed_legacy_in_place_but_inspection_does_not() {
     let original = serde_json::to_vec(&legacy).unwrap();
     fs::write(&config, &original).unwrap();
     fs::remove_dir_all(share.path().join("objects")).unwrap();
-    fs::remove_file(share.path().join("causal.json")).unwrap();
+    let database = share.path().join("state.db");
+    fs::remove_file(&database).unwrap();
     let manifest_path = share.path().join("manifest.json");
-    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let mut manifest =
+        serde_json::to_value(Manifest::empty(ShareId::parse(share_id).unwrap(), 0)).unwrap();
     manifest["management_epoch"] = json!([share_id, 3]);
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let obsolete = control.join(format!("{share_id}.p2p.json"));
@@ -116,8 +121,12 @@ fn run_upgrades_managed_legacy_in_place_but_inspection_does_not() {
     assert!(updated.get("managed").is_none());
     assert_eq!(updated["share_secret"], legacy["share_secret"]);
     assert!(!obsolete.exists());
-    let manifest: Value = serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
-    assert!(manifest.get("management_epoch").is_none());
+    assert!(!manifest_path.exists());
+    let connection = rusqlite::Connection::open(database).unwrap();
+    let epoch: Option<i64> = connection
+        .query_row("SELECT manifest_epoch FROM meta", [], |row| row.get(0))
+        .unwrap();
+    assert!(epoch.is_none());
     assert_eq!(updated["share_id"], share_id);
     assert_eq!(
         fs::read_dir(share.path().join("objects")).unwrap().count(),

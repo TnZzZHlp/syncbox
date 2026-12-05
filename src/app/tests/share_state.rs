@@ -10,7 +10,7 @@ fn init_registers_state_outside_the_shared_directory() {
     let result = app.init(&root, Some("config")).unwrap();
     assert!(!root.join(".syncbox").exists());
     assert!(app.paths().share_config(result.share_id).exists());
-    assert!(app.paths().share_manifest(result.share_id).exists());
+    assert!(app.paths().share_database(result.share_id).exists());
     assert!(app.paths().load_causal(result.share_id).is_ok());
     assert!(app.paths().share_known_peers(result.share_id).exists());
     assert!(app.paths().share_runtime_status(result.share_id).exists());
@@ -42,7 +42,10 @@ fn remove_requires_full_id_for_invalid_state() {
     let app = App::with_paths(DataPaths::from_root(temporary.path().join("data")));
     let result = app.init(&root, None).unwrap();
     let share_id = result.share_id.to_string();
-    fs::write(app.paths().share_manifest(result.share_id), "invalid").unwrap();
+    rusqlite::Connection::open(app.paths().share_database(result.share_id))
+        .unwrap()
+        .execute("UPDATE meta SET share_id = zeroblob(32)", [])
+        .unwrap();
 
     let error = app.remove(&share_id[..8]).unwrap_err().to_string();
     assert!(error.contains("use its full 64-character Share ID"));
@@ -84,6 +87,6 @@ fn multiple_shares_use_one_device_identity_and_independent_state() {
     assert_eq!(first.endpoint_id, second.endpoint_id);
     let report = app.status(None).unwrap();
     assert_eq!(report.shares.len(), 2);
-    assert!(app.paths().share_manifest(first.share_id).exists());
-    assert!(app.paths().share_manifest(second.share_id).exists());
+    assert!(app.paths().share_database(first.share_id).exists());
+    assert!(app.paths().share_database(second.share_id).exists());
 }

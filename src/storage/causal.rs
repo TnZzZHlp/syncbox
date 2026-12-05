@@ -17,15 +17,16 @@ use crate::{
     types::ShareId,
 };
 
+#[cfg(unix)]
+use super::atomic::{atomic_write_json_bounded, create_secure_dir, read_json};
 use super::{
     DataPaths, SMALL_STATE_MAX_BYTES,
     atomic::{
-        atomic_replace, atomic_write_json_bounded, atomic_write_named, atomic_write_with,
-        create_secure_dir, read_json, read_limited, sync_parent_directory,
+        atomic_replace, atomic_write_named, atomic_write_with, read_limited, sync_parent_directory,
     },
 };
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Installation {
     pub id: ShareId,
@@ -46,10 +47,10 @@ pub struct ParentMode {
     pub mode: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CausalStore {
-    format: u16,
+    pub(super) format: u16,
     pub writer: ShareId,
     pub ready: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -59,7 +60,8 @@ pub struct CausalStore {
 }
 
 pub(super) const PROJECTION_MAX_BYTES: u64 = 128 * 1024 * 1024;
-const STORE_LIMIT: u64 = 3 * MAX_STATE_BYTES as u64 + PROJECTION_MAX_BYTES + SMALL_STATE_MAX_BYTES;
+pub(super) const STORE_LIMIT: u64 =
+    3 * MAX_STATE_BYTES as u64 + PROJECTION_MAX_BYTES + SMALL_STATE_MAX_BYTES;
 #[cfg(unix)]
 const PARENT_MODES_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -75,7 +77,7 @@ impl CausalStore {
         }
     }
 
-    fn validate(&self, share: ShareId) -> Result<()> {
+    pub(super) fn validate(&self, share: ShareId) -> Result<()> {
         ensure!(self.format == 1, "unsupported causal state format");
         self.state.validate(share)?;
         ensure!(
@@ -105,25 +107,9 @@ impl CausalStore {
         }
         Ok(())
     }
-
-    pub(super) fn write_to(&self, share: ShareId, path: &Path) -> Result<()> {
-        self.validate(share)?;
-        atomic_write_json_bounded(path, self, true, STORE_LIMIT)
-    }
 }
 
 impl DataPaths {
-    pub(crate) fn load_causal(&self, share: ShareId) -> Result<CausalStore> {
-        let stored: CausalStore =
-            read_json(&self.share_path(share, Some("causal.json")), STORE_LIMIT)?;
-        stored.validate(share)?;
-        Ok(stored)
-    }
-
-    pub(crate) fn save_causal(&self, share: ShareId, store: &CausalStore) -> Result<()> {
-        store.write_to(share, &self.share_path(share, Some("causal.json")))
-    }
-
     #[cfg(unix)]
     pub(crate) fn save_parent_modes(&self, share: ShareId, modes: &[ParentMode]) -> Result<()> {
         atomic_write_json_bounded(
@@ -312,11 +298,6 @@ impl DataPaths {
         }
         Ok(())
     }
-}
-
-pub(super) fn prepare(root: &Path, share: ShareId, ready: bool) -> Result<()> {
-    create_secure_dir(&root.join("objects"))?;
-    CausalStore::new(share, ready).write_to(share, &root.join("causal.json"))
 }
 
 pub fn replace_materialized(staged: &Path, target: &Path) -> Result<()> {

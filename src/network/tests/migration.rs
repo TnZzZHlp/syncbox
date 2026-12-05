@@ -130,26 +130,25 @@ fn failed_migration_leaves_legacy_config_and_manifest_intact_and_can_retry() {
     config["managed"] = true.into();
     let legacy = serde_json::to_vec(&config).unwrap();
     fs::write(&config_path, &legacy).unwrap();
-    fs::remove_file(paths.share_dir(share).join("causal.json")).unwrap();
+    let manifest = serde_json::to_vec(&paths.load_manifest(share).unwrap()).unwrap();
+    fs::remove_file(paths.share_database(share)).unwrap();
     fs::remove_dir(paths.share_dir(share).join("objects")).unwrap();
     let obsolete = paths.share_dir(share).join("management.json");
     fs::write(&obsolete, b"obsolete control state").unwrap();
-    let manifest_path = paths.share_manifest(share);
-    let manifest = fs::read(&manifest_path).unwrap();
-    let blocked = paths.share_dir(share).join("migration-manifest.json");
-    fs::create_dir(&blocked).unwrap();
+    let manifest_path = paths.share_dir(share).join("manifest.json");
+    let invalid = b"{invalid legacy state}";
+    fs::write(&manifest_path, invalid).unwrap();
 
     let error = app.scan(&share.to_string()).err().unwrap();
-    assert!(error.to_string().contains("unable to migrate legacy share"));
+    assert!(error.downcast_ref::<serde_json::Error>().is_some());
     assert!(fs::read(config_path).unwrap() == legacy);
-    assert_eq!(fs::read(manifest_path).unwrap(), manifest);
-    assert!(!paths.share_dir(share).join("causal.json").exists());
+    assert_eq!(fs::read(&manifest_path).unwrap(), invalid);
     assert_eq!(
         fs::read(root.join("local")).unwrap(),
         b"not in the stored manifest"
     );
 
-    fs::remove_dir(blocked).unwrap();
+    fs::write(manifest_path, manifest).unwrap();
     assert!(app.scan(&share.to_string()).unwrap().changed);
     assert!(paths.load_config(share).unwrap().causal);
     assert!(!obsolete.exists());

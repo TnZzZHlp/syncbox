@@ -186,8 +186,9 @@ fn load_share(
     connections: Arc<ConnectionPool>,
 ) -> Result<(Arc<ActiveShare>, CausalStore)> {
     let mut config = paths.load_config(share_id)?;
+    let paths = paths.with_share_database(share_id)?;
     if !config.causal {
-        causal::migrate(paths, &mut config, endpoint_id)
+        causal::migrate(&paths, &mut config, endpoint_id)
             .map_err(|error| error.context(format!("unable to migrate legacy share {share_id}")))?;
     }
     let store = paths.load_causal(share_id)?;

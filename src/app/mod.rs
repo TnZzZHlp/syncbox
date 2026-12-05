@@ -37,9 +37,7 @@ pub use status::{STATUS_HEARTBEAT_STALE_MS, ShareStatus, StatusReport};
 use directory::{
     config_directory, determine_share_name, normalize_local_directory, path_to_config_string,
 };
-use status::{
-    RuntimeAssessment, StatusDetails, format_timestamp, process_alive, unsupported_symlink_count,
-};
+use status::{RuntimeAssessment, StatusDetails, format_timestamp, process_alive};
 
 #[derive(Clone)]
 pub struct App {
@@ -112,10 +110,13 @@ impl App {
         let mut runtime = RuntimeStatus::stopped(now_ms);
         runtime.last_scan_at_ms = Some(now_ms);
         runtime.pending_updates = manifest.entry_count();
-        self.paths
-            .create_share_state(&config, &manifest, &peers, &runtime)?;
-        #[cfg(any(unix, windows))]
-        self.paths.save_scan_hashes(config.share_id, &mut hashes);
+        self.paths.create_share_state_with_hashes(
+            &config,
+            &manifest,
+            &peers,
+            &runtime,
+            Some(&mut hashes),
+        )?;
 
         let ticket = ShareTicket::new(
             share_identity.share_id,
@@ -378,27 +379,14 @@ impl App {
         let mut details = Vec::with_capacity(share_ids.len());
         for share_id in share_ids {
             let config = self.paths.load_config(share_id)?;
-            let manifest = self.paths.load_manifest(share_id)?;
+            let manifest = self.paths.manifest_stats(share_id, config.causal)?;
             let peers = self.paths.load_known_peers(share_id)?;
             let status = self.paths.load_runtime_status(share_id)?;
             let assessment = self.assess_runtime(share_id, status.as_ref(), now_ms)?;
             let connected_peers = assessment.connected_peers(status.as_ref());
             let stored = status.unwrap_or_else(|| RuntimeStatus::stopped(now_ms));
             let last_scan_at_ms = stored.last_scan_at_ms.or(Some(manifest.scanned_at_ms));
-            let (manifest_entries, manifest_bytes, unsupported_items) = if config.causal {
-                let state = self.paths.load_causal(share_id)?.state;
-                (
-                    state.version_count(),
-                    state.encoded_size()?,
-                    state.unsupported_items(),
-                )
-            } else {
-                (
-                    manifest.entry_count(),
-                    self.paths.manifest_bytes(share_id)?,
-                    unsupported_symlink_count(&manifest),
-                )
-            };
+            let unsupported_items = manifest.unsupported;
             let local_error = stored.scan_error.is_some() || unsupported_items > 0;
             let runtime = if local_error && assessment.runtime != RuntimeState::Stopped {
                 RuntimeState::Degraded
@@ -424,11 +412,11 @@ impl App {
                 endpoint_id: endpoint_id.clone(),
                 runtime: runtime.as_str().to_owned(),
                 health: health.as_str().to_owned(),
-                files: manifest.entries.len(),
-                tombstones: manifest.tombstones.len(),
-                manifest_entries,
+                files: manifest.files,
+                tombstones: manifest.tombstones,
+                manifest_entries: manifest.entries,
                 manifest_entry_limit: MAX_MANIFEST_ENTRIES,
-                manifest_bytes,
+                manifest_bytes: manifest.bytes,
                 manifest_byte_limit: MANIFEST_MAX_BYTES,
                 known_peers: peers.peers.len(),
                 connected_peers,

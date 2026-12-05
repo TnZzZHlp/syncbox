@@ -58,6 +58,24 @@ impl ObjectChecks {
         Ok(damaged)
     }
 
+    pub(super) fn unchecked<'a>(
+        &self,
+        files: BTreeMap<&'a str, u64>,
+        touched: &BTreeSet<String>,
+    ) -> Result<Vec<(&'a str, u64)>> {
+        let status = self.lock()?;
+        Ok(files
+            .into_iter()
+            .filter(|(hash, size)| {
+                touched.contains(*hash)
+                    || status
+                        .verified
+                        .get(*hash)
+                        .is_none_or(|stamp| stamp.size != *size)
+            })
+            .collect())
+    }
+
     pub(in crate::network) fn has(
         &self,
         share: &ActiveShare,

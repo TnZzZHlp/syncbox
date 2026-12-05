@@ -170,6 +170,10 @@ async fn prepare_hello(
             }
         };
         let state = if ready {
+            ensure!(
+                share.paths.checkpoint_share(share.share_id)?,
+                "unable to checkpoint causal state before advertising it"
+            );
             store.state
         } else {
             State::empty(share.share_id)

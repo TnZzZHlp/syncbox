@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, fs::File, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    sync::{Arc, atomic::Ordering},
+};
 
 use anyhow::{Result, anyhow, ensure};
 
@@ -31,24 +35,40 @@ use super::{
 #[error("causal state needs {0} missing or corrupt content objects")]
 pub(super) struct MissingObjects(pub usize);
 
-fn require_objects(share: &ActiveShare, state: &State) -> Result<()> {
-    let missing = missing_objects(share, state)?;
+fn require_objects(
+    share: &ActiveShare,
+    state: &State,
+    touched: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    let missing = missing_objects(share, state, touched)?;
     ensure!(missing == 0, MissingObjects(missing));
-    share.paths.flush_objects(share.share_id)
+    Ok(())
 }
 
-fn missing_objects(share: &ActiveShare, state: &State) -> Result<usize> {
-    let mut count = 0;
-    for (hash, size) in state.files()? {
-        count += usize::from(!share.causal_object_checks.has(share, hash, size)?);
+fn missing_objects(
+    share: &ActiveShare,
+    state: &State,
+    touched: Option<&BTreeSet<String>>,
+) -> Result<usize> {
+    let files = state.files()?;
+    let check = |count, (hash, size)| {
+        Ok(count + usize::from(!share.causal_object_checks.has(share, hash, size)?))
+    };
+    if let Some(touched) = touched {
+        share
+            .causal_object_checks
+            .unchecked(files, touched)?
+            .into_iter()
+            .try_fold(0, check)
+    } else {
+        files.into_iter().try_fold(0, check)
     }
-    Ok(count)
 }
 
 pub(super) fn recover(share: &Arc<ActiveShare>, store: &mut CausalStore) -> Result<()> {
     if store.installing.is_some() {
         restore_parent_modes(share, &share.local_root()?)?;
-        require_objects(share, &store.state)?;
+        require_objects(share, &store.state, None)?;
     }
     recover_verified(share, store, None, None)
 }
@@ -74,15 +94,18 @@ fn recover_verified(
             target = store.state.project(share.local_endpoint_id).manifest;
             target.validate(share.share_id)?;
             pending.before = with_wire_spellings(actual.clone(), &[&target, &pending.before])?;
-            require_objects(share, &store.state)?;
+            require_objects(share, &store.state, None)?;
+            share.paths.flush_objects(share.share_id)?;
         }
         let armed = arm_type_removals(&mut pending, &target, &actual)?;
         if reconciled || armed {
             store.installing = Some(pending.clone());
-            share.paths.save_causal(share.share_id, store)?;
+            share
+                .paths
+                .save_replica(share.share_id, store, None, None, true)?;
         }
         install(share, &pending, &target, &actual)?;
-        complete_installation(share, store, &target)?;
+        complete_installation(share, store, &target, true)?;
     }
     let mut config = share.config()?;
     if store.ready && !config.initial_sync_complete {
@@ -188,6 +211,7 @@ fn scan_with_snapshot(
     };
     tracing::debug!(elapsed = ?started.elapsed(), compare_previous, full_scan, "causal directory scanned");
     let actual_paths = LocalPaths::new(&actual)?;
+    let mut touched = (!full_scan).then(BTreeSet::new);
     let mut changes = 0;
     for (path, dot) in &projection.visible {
         if actual_paths.find(path).is_none() {
@@ -203,6 +227,9 @@ fn scan_with_snapshot(
         }
         if !deferred.publish(share, value.as_ref())? {
             capture_object(share, &root, path, value.as_ref())?;
+        }
+        if let (Some(touched), Some(Value::File { sha256, .. })) = (&mut touched, &value) {
+            touched.insert(sha256.clone());
         }
         let wire_path = projected_paths.wire_path(path);
         store.state.change(
@@ -220,17 +247,18 @@ fn scan_with_snapshot(
                 .is_none_or(|deadline| deadline <= started),
             "file changes arrived during scan; waiting for a quiet directory"
         );
-        share
-            .causal_objects_dirty
-            .store(true, std::sync::atomic::Ordering::Release);
-        commit(share, store, actual, store.state.clone(), None)?;
+        share.causal_objects_dirty.store(true, Ordering::Release);
+        commit(share, store, actual, None, None, touched.as_ref())?;
         None
     } else {
+        if full_scan {
+            require_objects(share, &store.state, None)?;
+        }
+        #[cfg(any(unix, windows))]
+        super::persist_scan_hashes(share)?;
         Some(actual)
     };
     record_scan(share, changes)?;
-    #[cfg(any(unix, windows))]
-    super::persist_scan_hashes(share)?;
     Ok((
         ScanOutcome {
             changes,
@@ -256,9 +284,7 @@ pub(super) fn bootstrap_migration(share: &Arc<ActiveShare>) -> Result<()> {
     }
     store.ready = true;
     store.migration_pending = false;
-    commit(share, &mut store, actual, observed, None)?;
-    #[cfg(any(unix, windows))]
-    super::persist_scan_hashes(share)?;
+    commit(share, &mut store, actual, Some(observed), None, None)?;
     Ok(())
 }
 
@@ -275,7 +301,7 @@ pub(super) fn merge(
     store: &mut CausalStore,
     remote: &State,
 ) -> Result<bool> {
-    if missing_objects(share, &store.state)? != 0 {
+    if missing_objects(share, &store.state, None)? != 0 {
         return merge_without_obsolete_objects(share, store, remote);
     }
     if store.ready && store.installing.is_none() && store.state.merge(remote)? == store.state {
@@ -290,7 +316,7 @@ pub(super) fn merge(
     let observed = std::mem::replace(&mut store.state, merged);
     store.ready = true;
     store.migration_pending = false;
-    commit(share, store, before, observed, snapshot)?;
+    commit(share, store, before, Some(observed), snapshot, None)?;
     Ok(true)
 }
 
@@ -314,7 +340,8 @@ fn merge_without_obsolete_objects(
         pending.reconciled_through = store.state.counter(store.writer);
     }
     let merged = store.state.merge(remote)?;
-    require_objects(share, &merged)?;
+    require_objects(share, &merged, None)?;
+    share.paths.flush_objects(share.share_id)?;
     let target = merged.project(share.local_endpoint_id).manifest;
     target.validate(share.share_id)?;
     flush_before_rebase(share, &pending.before, &former_target)?;
@@ -324,7 +351,9 @@ fn merge_without_obsolete_objects(
     store.installing = Some(pending);
     store.ready = true;
     store.migration_pending = false;
-    share.paths.save_causal(share.share_id, store)?;
+    share
+        .paths
+        .save_replica(share.share_id, store, None, None, true)?;
     recover_verified(share, store, Some(target), None)?;
     Ok(true)
 }
@@ -354,52 +383,68 @@ pub(in crate::network) fn resolve(
         };
     let observed = store.state.clone();
     store.state.resolve(store.writer, path, keep)?;
-    commit(share, &mut store, projection.manifest, observed, None)
+    commit(
+        share,
+        &mut store,
+        projection.manifest,
+        Some(observed),
+        None,
+        None,
+    )
 }
 
 fn commit(
     share: &Arc<ActiveShare>,
     store: &mut CausalStore,
     before: Manifest,
-    observed: State,
+    observed: Option<State>,
     scanned: Option<Manifest>,
+    touched: Option<&BTreeSet<String>>,
 ) -> Result<()> {
     let target = store.state.project(share.local_endpoint_id).manifest;
     target.validate(share.share_id)?;
-    require_objects(share, &store.state)?;
+    require_objects(share, &store.state, touched)?;
+    share.paths.flush_objects(share.share_id)?;
+    let before = with_wire_spellings(before, &[&target])?;
+    if changed_paths(&before, &target)?.is_empty() {
+        complete_installation(share, store, &target, observed.is_some())?;
+        return recover_verified(share, store, None, None);
+    }
     store.installing = Some(Installation {
         id: ShareId::random(),
-        before: with_wire_spellings(before, &[&target])?,
-        observed,
+        before,
+        observed: observed.unwrap_or_else(|| store.state.clone()),
         reconciled_through: 0,
         type_removals: BTreeSet::new(),
     });
-    share.paths.save_causal(share.share_id, store)?;
-    if changed_paths(
-        &store
-            .installing
-            .as_ref()
-            .expect("installation was recorded")
-            .before,
-        &target,
-    )?
-    .is_empty()
-    {
-        complete_installation(share, store, &target)?;
-        recover_verified(share, store, None, None)
-    } else {
-        recover_verified(share, store, Some(target), scanned)
-    }
+    share
+        .paths
+        .save_replica(share.share_id, store, None, None, true)?;
+    recover_verified(share, store, Some(target), scanned)
 }
 
 fn complete_installation(
     share: &ActiveShare,
     store: &mut CausalStore,
     target: &Manifest,
+    durable: bool,
 ) -> Result<()> {
-    share.save_manifest(target)?;
     store.installing = None;
-    share.paths.save_causal(share.share_id, store)
+    let durable = durable || !share.config()?.initial_sync_complete;
+    let mut hashes = super::scan_hashes(share)?;
+    if durable {
+        hashes.retain_projection(target);
+    }
+    share.paths.save_replica(
+        share.share_id,
+        store,
+        Some(target),
+        Some(&mut hashes),
+        durable,
+    )?;
+    drop(hashes);
+    share.manifest_generation.fetch_add(1, Ordering::Relaxed);
+    Ok(())
 }
 
 fn reconcile(
@@ -472,9 +517,7 @@ fn reconcile(
         changed = true;
     }
     if changed {
-        share
-            .causal_objects_dirty
-            .store(true, std::sync::atomic::Ordering::Release);
+        share.causal_objects_dirty.store(true, Ordering::Release);
     }
     Ok(changed)
 }

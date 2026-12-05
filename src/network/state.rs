@@ -8,12 +8,12 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use iroh::{EndpointId, endpoint::Connection};
 use tokio::sync::Mutex;
 
 use crate::{
-    manifest::{Manifest, ScanHashes, current_time_ms},
+    manifest::{ScanHashes, current_time_ms},
     runtime::{RuntimeStatusCache, StatusUpdate},
     storage::DataPaths,
     types::{RuntimeState, RuntimeStatus, ShareConfig, ShareId, SyncHealth},
@@ -143,14 +143,6 @@ impl ActiveShare {
             schedule.retry_now();
         }
         drop(schedules);
-    }
-
-    pub(crate) fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
-        if manifest.share_id != self.share_id {
-            bail!("manifest belongs to another share");
-        }
-        self.manifest_generation.fetch_add(1, Ordering::Relaxed);
-        self.paths.save_manifest(manifest)
     }
 
     pub(crate) fn local_root(&self) -> Result<PathBuf> {

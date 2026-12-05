@@ -20,6 +20,10 @@ pub(in crate::network) fn migrate(
 ) -> Result<()> {
     let share_id = config.share_id;
     ensure!(!config.causal, "share is already causal");
+    if paths.resume_causal_migration(config)? {
+        return Ok(());
+    }
+    #[cfg(windows)]
     let previous = paths.load_manifest(share_id)?;
     let root = Path::new(&config.local_directory);
     ensure_directory_isolated_from_data_root(paths, &config_directory(config)?)?;
@@ -72,8 +76,6 @@ pub(in crate::network) fn migrate(
             }
         }
     }
-    #[cfg(not(windows))]
-    drop(previous);
     let projection = if owner {
         let mut projection = store.state.project(endpoint).manifest;
         projection.scanned_at_ms = now;
@@ -84,9 +86,7 @@ pub(in crate::network) fn migrate(
     config.causal = true;
     config.managed = false;
     config.initial_sync_complete = owner;
-    paths.commit_causal_migration(config, &store, &projection)?;
-    #[cfg(any(unix, windows))]
-    paths.save_scan_hashes(share_id, &mut hashes);
+    paths.commit_causal_migration(config, &store, &projection, &mut hashes)?;
     let role = if owner { "owner" } else { "joiner" };
     info!(%share_id, role, imported_objects = imported, "migrated legacy share to causal synchronization");
     Ok(())

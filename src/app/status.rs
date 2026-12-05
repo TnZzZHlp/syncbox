@@ -3,22 +3,9 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
-use crate::{
-    manifest::Manifest,
-    types::{RuntimeState, RuntimeStatus},
-};
+use crate::types::{RuntimeState, RuntimeStatus};
 
 pub use super::directory::process_alive;
-
-#[cfg(windows)]
-pub fn unsupported_symlink_count(manifest: &Manifest) -> usize {
-    manifest.symlinks.len()
-}
-
-#[cfg(not(windows))]
-pub const fn unsupported_symlink_count(_manifest: &Manifest) -> usize {
-    0
-}
 
 pub const STATUS_HEARTBEAT_STALE_MS: u64 = 90_000;
 

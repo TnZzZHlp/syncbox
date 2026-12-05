@@ -54,8 +54,7 @@ fn read_causal_tree(share: &ActiveShare, root: &Path) -> Result<Manifest> {
 #[cfg(any(unix, windows))]
 fn persist_scan_hashes(share: &ActiveShare) -> Result<()> {
     let mut hashes = scan_hashes(share)?;
-    share.paths.save_scan_hashes(share.share_id, &mut hashes);
-    Ok(())
+    share.paths.save_scan_hashes(share.share_id, &mut hashes)
 }
 
 #[cfg(test)]
@@ -92,18 +91,15 @@ fn scan_share(
         }
     };
     if store.ready
+        && outcome.full_scan
         && let Ok(_exclusive) = share.causal_object_gate.try_write()
-        && share.causal_objects_dirty.swap(false, Ordering::AcqRel)
+        && share.causal_objects_dirty.load(Ordering::Acquire)
+        && share.paths.checkpoint_share(share.share_id)?
     {
         let files = store.state.files()?;
-        if let Err(error) = share
-            .paths
-            .prune_objects(share.share_id, &files)
-            .and_then(|()| share.causal_object_checks.retain(&files))
-        {
-            share.causal_objects_dirty.store(true, Ordering::Release);
-            return Err(error);
-        }
+        share.paths.prune_objects(share.share_id, &files)?;
+        share.causal_object_checks.retain(&files)?;
+        share.causal_objects_dirty.store(false, Ordering::Release);
     }
     Ok(outcome)
 }

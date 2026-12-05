@@ -58,7 +58,7 @@ fn valid_causal_projection_larger_than_a_legacy_manifest_can_be_persisted() {
     }
     let projection = store.state.project(registered.endpoint_id).manifest;
     app.paths().save_manifest(&projection).unwrap();
-    assert!(app.paths().manifest_bytes(id).unwrap() > MANIFEST_MAX_BYTES);
+    assert!(serde_json::to_vec(&projection).unwrap().len() as u64 > MANIFEST_MAX_BYTES);
     store.installing = Some(Installation {
         id: crate::types::ShareId::random(),
         before: projection,

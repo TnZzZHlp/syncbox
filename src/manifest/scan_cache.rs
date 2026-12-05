@@ -5,7 +5,7 @@ use super::{
     scan::{ScanStamp, descendants},
 };
 
-pub(super) type Entries = BTreeMap<String, (ScanStamp, String)>;
+pub type Entries = BTreeMap<String, (ScanStamp, String)>;
 
 #[derive(Default)]
 pub struct ScanHashes {
@@ -13,7 +13,9 @@ pub struct ScanHashes {
     #[cfg(unix)]
     linked: BTreeSet<String>,
     #[cfg(any(unix, windows))]
-    dirty: bool,
+    changed: BTreeSet<String>,
+    #[cfg(any(unix, windows))]
+    reset: bool,
 }
 
 const RACY_WINDOW_MS: u64 = 2_000;
@@ -50,17 +52,15 @@ impl ScanHashes {
         evictions: Vec<String>,
         files: &BTreeMap<String, ManifestEntry>,
     ) {
-        if hits == self.entries.len() && updates.is_empty() {
+        if hits == self.entries.len() && updates.is_empty() && evictions.is_empty() {
             return;
         }
         for path in evictions {
-            self.entries.remove(&path);
+            self.evict(&path);
         }
-        self.entries.retain(|path, _| files.contains_key(path));
-        self.entries.extend(updates);
-        #[cfg(any(unix, windows))]
-        {
-            self.dirty = true;
+        self.retain(|path, _| files.contains_key(path));
+        for (path, value) in updates {
+            self.insert(path, value);
         }
     }
 
@@ -82,21 +82,47 @@ impl ScanHashes {
             );
         }
         for path in evictions {
-            if self.entries.remove(&path).is_some() {
-                #[cfg(any(unix, windows))]
-                {
-                    self.dirty = true;
-                }
-            }
+            self.evict(&path);
         }
         for (name, value) in updates {
             if files.contains_key(&name) {
-                self.entries.insert(name, value);
-                #[cfg(any(unix, windows))]
-                {
-                    self.dirty = true;
-                }
+                self.insert(name, value);
             }
+        }
+    }
+
+    pub(crate) fn retain_projection(&mut self, manifest: &super::Manifest) {
+        self.retain(|path, hash| {
+            manifest
+                .entries
+                .get(path)
+                .is_some_and(|entry| entry.sha256 == hash)
+        });
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&str, &str) -> bool) {
+        self.entries.retain(|path, (_, hash)| {
+            let keep = keep(path, hash);
+            #[cfg(any(unix, windows))]
+            if !keep {
+                self.changed.insert(path.clone());
+            }
+            keep
+        });
+    }
+
+    fn evict(&mut self, path: &str) {
+        if self.entries.remove(path).is_some() {
+            #[cfg(any(unix, windows))]
+            self.changed.insert(path.to_owned());
+        }
+    }
+
+    fn insert(&mut self, path: String, value: (ScanStamp, String)) {
+        if self.entries.get(&path) != Some(&value) {
+            #[cfg(any(unix, windows))]
+            self.changed.insert(path.clone());
+            self.entries.insert(path, value);
         }
     }
 
@@ -123,20 +149,23 @@ impl ScanHashes {
 #[cfg(any(unix, windows))]
 mod persisted {
     use anyhow::{Result, ensure};
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
+    #[cfg(test)]
+    use serde::Serialize;
 
     use crate::{
         manifest::{MAX_MANIFEST_ENTRIES, causal::validate_path, model::validate_file_hash},
         types::ShareId,
     };
 
-    use super::{ScanHashes, ScanStamp};
+    use super::{Entries, ScanHashes, ScanStamp};
 
     #[cfg(unix)]
     const FORMAT: u16 = 1;
     #[cfg(windows)]
     const FORMAT: u16 = 2;
 
+    #[cfg(test)]
     #[derive(Serialize)]
     struct Output<'a> {
         format: u16,
@@ -153,10 +182,8 @@ mod persisted {
     }
 
     impl ScanHashes {
-        pub(crate) fn encode(&self, share: ShareId) -> Result<Option<Vec<u8>>> {
-            if !self.dirty {
-                return Ok(None);
-            }
+        #[cfg(test)]
+        pub(crate) fn encode(&self, share: ShareId) -> Result<Vec<u8>> {
             let output = Output {
                 format: FORMAT,
                 share,
@@ -170,7 +197,7 @@ mod persisted {
             serde_json::to_writer(&mut bytes, &output)?;
             let checksum = blake3::hash(&bytes[blake3::OUT_LEN..]);
             bytes[..blake3::OUT_LEN].copy_from_slice(checksum.as_bytes());
-            Ok(Some(bytes))
+            Ok(bytes)
         }
 
         pub(crate) fn decode(share: ShareId, bytes: &[u8]) -> Result<Self> {
@@ -191,25 +218,55 @@ mod persisted {
                     && input.entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
                 "invalid scan cache entry count or order"
             );
-            for (path, stamp, hash) in &input.entries {
+            Self::from_rows(
+                input
+                    .entries
+                    .into_iter()
+                    .map(|(path, stamp, hash)| (path, (stamp, hash)))
+                    .collect(),
+            )
+        }
+
+        pub(crate) fn from_rows(entries: Entries) -> Result<Self> {
+            ensure!(
+                entries.len() <= MAX_MANIFEST_ENTRIES,
+                "too many scan cache entries"
+            );
+            for (path, (stamp, hash)) in &entries {
                 validate_path(path)?;
                 validate_file_hash(hash)?;
                 ensure!(stamp.valid(), "invalid scan cache file stamp");
             }
             Ok(Self {
-                entries: input
-                    .entries
-                    .into_iter()
-                    .map(|(path, stamp, hash)| (path, (stamp, hash)))
-                    .collect(),
-                #[cfg(unix)]
-                linked: std::collections::BTreeSet::new(),
-                dirty: false,
+                entries,
+                ..Self::default()
             })
         }
 
-        pub(crate) const fn mark_saved(&mut self) {
-            self.dirty = false;
+        pub(crate) const fn entries(&self) -> &Entries {
+            &self.entries
+        }
+
+        pub(crate) fn changes(&self) -> impl Iterator<Item = (&str, Option<&(ScanStamp, String)>)> {
+            self.changed
+                .iter()
+                .map(|path| (path.as_str(), self.entries.get(path)))
+        }
+
+        pub(crate) const fn needs_reset(&self) -> bool {
+            self.reset
+        }
+
+        pub(crate) fn discarded() -> Self {
+            Self {
+                reset: true,
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn mark_saved(&mut self) {
+            self.changed.clear();
+            self.reset = false;
         }
     }
 }

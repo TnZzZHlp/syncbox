@@ -9,6 +9,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,21 +20,20 @@ use iroh::EndpointId;
 use rand::RngExt as _;
 
 use crate::{
-    manifest::Manifest,
+    manifest::{Manifest, ScanHashes},
     types::{KnownPeers, RuntimeStatus, ShareConfig, ShareId},
 };
 
 mod atomic;
 mod causal;
+mod db;
 mod durability;
 mod locks;
 mod migration;
-#[cfg(any(unix, windows))]
-mod scan_cache;
 
 use atomic::{
-    atomic_write, atomic_write_ephemeral_json, atomic_write_json, atomic_write_json_bounded,
-    create_secure_dir, read_bounded, read_json, sync_parent_directory,
+    atomic_write, atomic_write_ephemeral_json, atomic_write_json, create_secure_dir, read_bounded,
+    read_json, sync_parent_directory,
 };
 use locks::{acquire_lock, create_lock_file, try_acquire_lock};
 
@@ -50,6 +50,7 @@ const IDENTITY_KEY_BYTES: u64 = 32;
 #[derive(Clone, Debug)]
 pub struct DataPaths {
     root: PathBuf,
+    database: Option<Arc<db::SharedDb>>,
 }
 
 impl DataPaths {
@@ -59,7 +60,7 @@ impl DataPaths {
             if !root.is_absolute() {
                 bail!("SYNCBOX_DATA_DIR must be an absolute path");
             }
-            return Ok(Self { root });
+            return Ok(Self::from_root(root));
         }
 
         #[cfg(unix)]
@@ -71,12 +72,14 @@ impl DataPaths {
             })?
             .data_local_dir()
             .join("syncbox");
-        Ok(Self { root })
+        Ok(Self::from_root(root))
     }
 
-    #[cfg(test)]
-    pub const fn from_root(root: PathBuf) -> Self {
-        Self { root }
+    pub(crate) const fn from_root(root: PathBuf) -> Self {
+        Self {
+            root,
+            database: None,
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -122,10 +125,6 @@ impl DataPaths {
 
     pub fn share_config(&self, share_id: ShareId) -> PathBuf {
         self.share_path(share_id, Some("config.json"))
-    }
-
-    pub fn share_manifest(&self, share_id: ShareId) -> PathBuf {
-        self.share_path(share_id, Some("manifest.json"))
     }
 
     pub fn share_known_peers(&self, share_id: ShareId) -> PathBuf {
@@ -182,6 +181,17 @@ impl DataPaths {
         peers: &KnownPeers,
         runtime: &RuntimeStatus,
     ) -> Result<()> {
+        self.create_share_state_with_hashes(config, manifest, peers, runtime, None)
+    }
+
+    pub(crate) fn create_share_state_with_hashes(
+        &self,
+        config: &ShareConfig,
+        manifest: &Manifest,
+        peers: &KnownPeers,
+        runtime: &RuntimeStatus,
+        hashes: Option<&mut ScanHashes>,
+    ) -> Result<()> {
         let share_id = config.share_id;
         config.validate(share_id)?;
         if !config.causal {
@@ -208,11 +218,12 @@ impl DataPaths {
         create_secure_dir(&staging.join("tmp"))?;
         let write_result = (|| -> Result<()> {
             atomic_write_json(&staging.join("config.json"), config, true)?;
-            atomic_write_json_bounded(
-                &staging.join("manifest.json"),
+            create_secure_dir(&staging.join("objects"))?;
+            Self::create_database(
+                &staging,
                 manifest,
-                false,
-                causal::PROJECTION_MAX_BYTES,
+                &CausalStore::new(share_id, config.initial_sync_complete),
+                hashes,
             )?;
             atomic_write_json(&staging.join("known_peers.json"), peers, false)?;
             atomic_write_ephemeral_json(
@@ -220,7 +231,6 @@ impl DataPaths {
                 runtime,
                 SMALL_STATE_MAX_BYTES,
             )?;
-            causal::prepare(&staging, share_id, config.initial_sync_complete)?;
             fs::rename(&staging, &target).with_context(|| {
                 format!(
                     "unable to publish registered share directory {}",
@@ -284,6 +294,12 @@ impl DataPaths {
         })?;
         sync_parent_directory(&self.shares_dir())?;
         Ok(())
+    }
+
+    fn acquire_database_migration_lock(&self, share: ShareId) -> Result<File> {
+        let path = self.locks_dir().join(format!("{share}.state-db.lock"));
+        create_lock_file(&path)?;
+        acquire_lock(&path)
     }
 
     pub fn acquire_registry_lock(&self) -> Result<File> {
@@ -431,48 +447,6 @@ impl DataPaths {
     pub fn save_config(&self, config: &ShareConfig) -> Result<()> {
         config.validate(config.share_id)?;
         atomic_write_json(&self.share_config(config.share_id), config, true)
-    }
-
-    pub fn load_manifest(&self, share_id: ShareId) -> Result<Manifest> {
-        let limit = self.registered_manifest_file_limit(share_id)?;
-        let manifest: Manifest = read_json(&self.share_manifest(share_id), limit)?;
-        manifest.validate(share_id)?;
-        Ok(manifest)
-    }
-
-    pub fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
-        manifest.validate(manifest.share_id)?;
-        let limit = self.registered_manifest_file_limit(manifest.share_id)?;
-        atomic_write_json_bounded(
-            &self.share_manifest(manifest.share_id),
-            manifest,
-            false,
-            limit,
-        )
-    }
-
-    fn registered_manifest_file_limit(&self, share_id: ShareId) -> Result<u64> {
-        match self.load_config(share_id) {
-            Ok(config) => Ok(manifest_file_limit(config.causal)),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                Ok(MANIFEST_MAX_BYTES)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    pub(crate) fn manifest_bytes(&self, share_id: ShareId) -> Result<u64> {
-        let path = self.share_manifest(share_id);
-        let metadata =
-            fs::metadata(&path).with_context(|| format!("unable to inspect {}", path.display()))?;
-        if !metadata.is_file() {
-            bail!("{} is not a regular file", path.display());
-        }
-        Ok(metadata.len())
     }
 
     pub fn load_known_peers(&self, share_id: ShareId) -> Result<KnownPeers> {

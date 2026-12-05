@@ -5,17 +5,15 @@ use tracing::warn;
 
 use crate::{
     app::directory::canonical_or_projected_path,
-    manifest::Manifest,
+    manifest::{Manifest, ScanHashes},
     types::{ShareConfig, ShareId},
 };
 
 use super::{
     DataPaths,
-    atomic::{
-        atomic_replace, atomic_write_json_bounded, create_secure_dir, read_json,
-        sync_parent_directory,
-    },
-    causal::{CausalStore, PROJECTION_MAX_BYTES},
+    atomic::{create_secure_dir, sync_parent_directory},
+    causal::CausalStore,
+    db::Update,
 };
 
 impl DataPaths {
@@ -41,46 +39,39 @@ impl DataPaths {
         config: &ShareConfig,
         store: &CausalStore,
         projection: &Manifest,
+        hashes: &mut ScanHashes,
     ) -> Result<()> {
-        let share = config.share_id;
-        let staged = self.share_path(share, Some("migration-manifest.json"));
-        let prepare = (|| {
-            self.save_causal(share, store)?;
-            projection.validate(share)?;
-            atomic_write_json_bounded(&staged, projection, true, PROJECTION_MAX_BYTES)
-        })();
-        let result = prepare.and_then(|()| self.save_config(config));
-        if let Err(error) = result {
-            if self.load_config(share).is_ok_and(|saved| !saved.causal) {
-                let cleanup = remove_if_present(&self.share_path(share, Some("causal.json")))
-                    .and_then(|()| remove_if_present(&staged))
-                    .and_then(|()| sync_parent_directory(&self.share_dir(share)));
-                if let Err(cleanup) = cleanup {
-                    return Err(
-                        error.context(format!("unable to clean up staged migration: {cleanup:#}"))
-                    );
-                }
-            }
-            return Err(error);
+        self.update_database(
+            config.share_id,
+            Update {
+                causal: Some(store),
+                manifest: Some(projection),
+                hashes: Some(hashes),
+                durable: true,
+                legacy_upgrade: true,
+            },
+        )?;
+        self.save_config(config)
+    }
+
+    pub(crate) fn resume_causal_migration(&self, config: &mut ShareConfig) -> Result<bool> {
+        if !self.causal_upgrade_pending(config.share_id)? {
+            return Ok(false);
         }
-        Ok(())
+        let store = self.load_causal(config.share_id)?;
+        config.causal = true;
+        config.managed = false;
+        config.initial_sync_complete = store.ready;
+        self.save_config(config)?;
+        Ok(true)
     }
 
     pub(crate) fn finish_causal_migration(&self, share: ShareId) -> Result<()> {
-        let staged = self.share_path(share, Some("migration-manifest.json"));
-        match fs::symlink_metadata(&staged) {
-            Ok(metadata) => ensure!(metadata.is_file(), "invalid staged causal projection"),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+        if self.causal_upgrade_pending(share)? {
+            self.clean_legacy_state(share);
+            self.clear_causal_upgrade(share)?;
         }
-        let manifest: Manifest = read_json(&staged, PROJECTION_MAX_BYTES)?;
-        manifest.validate(share)?;
-        self.clean_legacy_state(share);
-        let directory = self.share_dir(share);
-        sync_parent_directory(&directory)?;
-        atomic_replace(&staged, &self.share_manifest(share))
-            .context("unable to publish the staged causal projection")?;
-        sync_parent_directory(&directory)
+        Ok(())
     }
 
     fn clean_legacy_state(&self, share: ShareId) {

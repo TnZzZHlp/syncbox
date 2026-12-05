@@ -11,7 +11,7 @@ use super::{
     model::{validate_file_hash, validate_permissions, validate_symlink_target},
 };
 
-const MAX_WRITERS: usize = 4096;
+pub const MAX_WRITERS: usize = 4096;
 pub const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(target_os = "macos")]
@@ -275,7 +275,7 @@ impl Value {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Version {
+pub struct Version {
     dot: Dot,
     rank: u64,
     value: Value,
@@ -284,10 +284,10 @@ struct Version {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
-    share_id: ShareId,
-    rank: u64,
-    seen: BTreeMap<ShareId, u64>,
-    entries: BTreeMap<String, Vec<Version>>,
+    pub(crate) share_id: ShareId,
+    pub(crate) rank: u64,
+    pub(crate) seen: BTreeMap<ShareId, u64>,
+    pub(crate) entries: BTreeMap<String, Vec<Version>>,
 }
 
 pub struct Projection {

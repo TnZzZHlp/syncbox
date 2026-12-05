@@ -8,6 +8,7 @@ use super::atomic::atomic_write_with;
 use super::*;
 
 mod atomic;
+mod database;
 mod registry;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod scan_cache;
