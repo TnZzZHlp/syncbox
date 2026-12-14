@@ -13,6 +13,31 @@ fn invalid_share_directories_are_not_registered_shares() {
 }
 
 #[test]
+fn sync_triggers_are_private_and_consumed_once() {
+    let temporary = TempDir::new().unwrap();
+    let paths = DataPaths::from_root(temporary.path().join("data"));
+    let id = ShareId::random();
+    assert!(!paths.take_sync_trigger(id).unwrap());
+    paths.write_sync_trigger(id).unwrap();
+    paths.write_sync_trigger(id).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (path, mode) in [
+            (paths.triggers_dir(), 0o700),
+            (paths.share_sync_trigger(id), 0o600),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+    }
+    assert!(paths.take_sync_trigger(id).unwrap());
+    assert!(!paths.take_sync_trigger(id).unwrap());
+}
+
+#[test]
 fn removing_share_state_preserves_other_directories() {
     let temporary = TempDir::new().unwrap();
     let paths = DataPaths::from_root(temporary.path().join("data"));
@@ -25,8 +50,10 @@ fn removing_share_state_preserves_other_directories() {
     paths.ensure_share_layout(other_share_id).unwrap();
     fs::write(paths.share_config(share_id), "private state").unwrap();
 
+    paths.write_sync_trigger(share_id).unwrap();
     paths.remove_share_state(share_id).unwrap();
 
+    assert!(!paths.share_sync_trigger(share_id).exists());
     assert!(!paths.share_dir(share_id).exists());
     assert!(paths.share_dir(other_share_id).is_dir());
     assert_eq!(

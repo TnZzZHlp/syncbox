@@ -6,6 +6,17 @@ use notify::{
 };
 
 #[test]
+fn requested_full_scan_bypasses_a_recent_watched_scan() {
+    let mut scans = WatchScans::default();
+    let now = Instant::now();
+    scans.completed(now, true);
+    assert!(!scans.due(now, true));
+    scans.request_full_scan(now);
+    assert!(scans.due(now, true));
+    assert!(matches!(scans.take(now, true), Some(ScanScope::Full)));
+}
+
+#[test]
 fn scans_follow_events_without_postponing_the_full_scan() {
     let mut scans = WatchScans::default();
     let now = Instant::now();

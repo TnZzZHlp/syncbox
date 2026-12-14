@@ -115,6 +115,9 @@ async fn run_share_worker(
         if endpoint.is_closed() {
             break Ok(());
         }
+        if let Err(error) = share.consume_sync_trigger().await {
+            error!(share_id = %share.share_id, error = %format_args!("{error:#}"), "unable to consume sync trigger");
+        }
         let scan = scan_active_share(&share).await;
         drop(permit);
         match scan {

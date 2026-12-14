@@ -1,6 +1,86 @@
 use super::*;
 
 #[test]
+fn sync_without_registered_shares_is_empty() {
+    let temporary = TempDir::new().unwrap();
+    let app = App::with_paths(DataPaths::from_root(temporary.path().join("data")));
+    assert!(app.sync(None).unwrap().shares.is_empty());
+}
+
+#[test]
+fn sync_scans_all_offline_shares() {
+    let temporary = TempDir::new().unwrap();
+    let app = App::with_paths(DataPaths::from_root(temporary.path().join("data")));
+    for name in ["first", "second"] {
+        let root = temporary.path().join(name);
+        fs::create_dir(&root).unwrap();
+        app.init(&root, None).unwrap();
+        fs::write(root.join("new"), "value").unwrap();
+    }
+    let result = app.sync(None).unwrap();
+    assert_eq!(result.shares.len(), 2);
+    for share in result.shares {
+        let SyncShareMode::Offline(scan) = share.outcome.unwrap() else {
+            panic!("expected offline scan")
+        };
+        assert_eq!(scan.files, 1);
+        assert!(scan.changed);
+        assert!(
+            app.paths()
+                .load_manifest(share.share_id)
+                .unwrap()
+                .entries
+                .contains_key("new")
+        );
+    }
+}
+
+#[test]
+fn sync_selects_one_offline_share_by_prefix() {
+    let temporary = TempDir::new().unwrap();
+    let app = App::with_paths(DataPaths::from_root(temporary.path().join("data")));
+    let root = temporary.path().join("first");
+    fs::create_dir(&root).unwrap();
+    let id = app.init(&root, None).unwrap().share_id;
+    let other = temporary.path().join("second");
+    fs::create_dir(&other).unwrap();
+    let second = app.init(&other, None).unwrap().share_id;
+    fs::write(other.join("new"), "value").unwrap();
+    let result = app.sync(Some(&id.to_string()[..16])).unwrap();
+    assert_eq!(result.shares.len(), 1);
+    assert_eq!(result.shares[0].share_id, id);
+    assert!(matches!(
+        result.shares[0].outcome,
+        Ok(SyncShareMode::Offline(_))
+    ));
+    assert!(
+        app.paths()
+            .load_manifest(second)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
+fn sync_signals_a_locked_share_without_scanning() {
+    let temporary = TempDir::new().unwrap();
+    let app = App::with_paths(DataPaths::from_root(temporary.path().join("data")));
+    let root = temporary.path().join("shared");
+    fs::create_dir(&root).unwrap();
+    let id = app.init(&root, None).unwrap().share_id;
+    let _lock = app.paths().try_acquire_share_lock(id).unwrap().unwrap();
+    fs::write(root.join("new"), "value").unwrap();
+    let result = app.sync(Some(&id.to_string())).unwrap();
+    assert!(matches!(
+        result.shares[0].outcome,
+        Ok(SyncShareMode::Triggered)
+    ));
+    assert!(app.paths().take_sync_trigger(id).unwrap());
+    assert!(app.paths().load_manifest(id).unwrap().entries.is_empty());
+}
+
+#[test]
 fn init_registers_state_outside_the_shared_directory() {
     let temporary = TempDir::new().unwrap();
     let root = temporary.path().join("workspace");

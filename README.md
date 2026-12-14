@@ -93,9 +93,15 @@ syncbox add-peer SHARE_ID ENDPOINT_ID
 syncbox conflicts SHARE_ID
 syncbox resolve SHARE_ID PATH [--keep VERSION | --delete]
 syncbox scan SHARE_ID
+syncbox sync [SHARE_ID]
 syncbox ticket SHARE_ID
 syncbox remove SHARE_ID
 ```
+
+`syncbox sync` processes all registered shares, or one selected by ID or unique prefix. For a share
+managed by `syncbox run`, it requests a full scan and immediate peer retries without waiting for
+completion. Otherwise it scans locally without contacting peers. Failures are reported per share
+and cause a nonzero exit after all selected shares have been processed.
 
 `syncbox peers` lists known peers, currently connected peers, and configured initial peers for all
 registered shares, or for one share selected by its ID or a unique prefix. It reads only local state

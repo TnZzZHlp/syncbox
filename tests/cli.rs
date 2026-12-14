@@ -14,6 +14,96 @@ fn syncbox() -> Command {
 }
 
 #[test]
+fn sync_reports_empty_registry() {
+    let temporary = TempDir::new().unwrap();
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", temporary.path().join("data"))
+        .arg("sync")
+        .assert()
+        .success()
+        .stdout("No shared directories registered\n");
+}
+
+#[test]
+fn sync_reports_offline_and_background_modes() {
+    let temporary = TempDir::new().unwrap();
+    let data = temporary.path().join("data");
+    let root = temporary.path().join("shared");
+    fs::create_dir(&root).unwrap();
+    let init = syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .arg("init")
+        .arg(&root)
+        .assert()
+        .success();
+    let id = std::str::from_utf8(&init.get_output().stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("Share ID: "))
+        .unwrap();
+    fs::write(root.join("new"), "value").unwrap();
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .arg("sync")
+        .assert()
+        .success()
+        .stdout(contains(format!(
+            "{id}: Offline scan complete. Files: 1. Changes detected: true"
+        )));
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .args(["sync", &id[..8]])
+        .assert()
+        .success()
+        .stdout(contains("Changes detected: false"));
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(data.join("locks").join(format!("{id}.lock")))
+        .unwrap();
+    fs4::FileExt::lock(&lock).unwrap();
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .args(["sync", id])
+        .assert()
+        .success()
+        .stdout(contains(format!("{id}: Background sync requested")));
+    assert!(data.join("triggers").join(format!("{id}.trigger")).exists());
+}
+
+#[test]
+fn sync_continues_after_an_offline_failure_and_exits_unsuccessfully() {
+    let temporary = TempDir::new().unwrap();
+    let data = temporary.path().join("data");
+    let mut shares = Vec::new();
+    for name in ["one", "two"] {
+        let root = temporary.path().join(name);
+        fs::create_dir(&root).unwrap();
+        let init = syncbox()
+            .env("SYNCBOX_DATA_DIR", &data)
+            .arg("init")
+            .arg(&root)
+            .assert()
+            .success();
+        let id = std::str::from_utf8(&init.get_output().stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("Share ID: "))
+            .unwrap();
+        shares.push((id.to_owned(), root));
+    }
+    shares.sort();
+    fs::remove_dir(&shares[0].1).unwrap();
+    syncbox()
+        .env("SYNCBOX_DATA_DIR", &data)
+        .arg("sync")
+        .assert()
+        .failure()
+        .stderr(contains(format!("{}: Sync failed:", shares[0].0)))
+        .stdout(contains(format!("{}: Offline scan complete", shares[1].0)));
+}
+
+#[test]
 fn init_and_status_keep_state_outside_the_shared_directory() {
     let temporary = TempDir::new().unwrap();
     let shared_directory = temporary.path().join("shared");

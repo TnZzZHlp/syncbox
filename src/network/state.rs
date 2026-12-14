@@ -65,6 +65,17 @@ pub(super) struct ShareRuntime {
 }
 
 impl ActiveShare {
+    pub(super) async fn consume_sync_trigger(&self) -> Result<()> {
+        if self.paths.take_sync_trigger(self.share_id)? {
+            self.watch_scans
+                .lock()
+                .expect("watch scans lock poisoned")
+                .request_full_scan(Instant::now());
+            self.retry_peers().await;
+        }
+        Ok(())
+    }
+
     pub(super) fn scan_deadline(&self) -> Option<Instant> {
         self.watch_scans
             .lock()

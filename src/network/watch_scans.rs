@@ -40,6 +40,12 @@ impl WatchScans {
         }
     }
 
+    pub(super) fn request_full_scan(&mut self, now: Instant) {
+        self.pending = Some(ScanScope::Full);
+        self.deadline = Some(now);
+        self.retry_at = None;
+    }
+
     pub(super) fn record(
         &mut self,
         root: &Path,
@@ -51,6 +57,11 @@ impl WatchScans {
             .is_ok_and(|event| !event.paths.is_empty() && !scan_event_is_relevant(event))
         {
             return false;
+        }
+        if matches!(self.pending, Some(ScanScope::Full))
+            && self.deadline.is_some_and(|deadline| deadline <= now)
+        {
+            return true;
         }
         self.deadline = Some(now + SCAN_QUIET_PERIOD);
         let scope = self

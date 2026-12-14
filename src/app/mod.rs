@@ -269,12 +269,37 @@ impl App {
         Ok(RemoveCommandResult { share_id })
     }
 
+    pub fn sync(&self, selector: Option<&str>) -> Result<SyncCommandResult> {
+        let _registry_lock = self.paths.acquire_registry_lock()?;
+        let shares = self
+            .inspection_share_ids(selector)?
+            .into_iter()
+            .map(|share_id| SyncShareResult {
+                share_id,
+                outcome: self.sync_share(share_id),
+            })
+            .collect();
+        Ok(SyncCommandResult { shares })
+    }
+
+    fn sync_share(&self, share_id: ShareId) -> Result<SyncShareMode> {
+        let Some(_lock) = self.paths.try_acquire_share_lock(share_id)? else {
+            self.paths.write_sync_trigger(share_id)?;
+            return Ok(SyncShareMode::Triggered);
+        };
+        self.scan_locked(share_id).map(SyncShareMode::Offline)
+    }
+
     pub fn scan(&self, selector: &str) -> Result<ScanCommandResult> {
         let _registry_lock = self.paths.acquire_registry_lock()?;
         let share_id = self.resolve_share_selector(selector)?;
         let Some(_share_lock) = self.paths.try_acquire_share_lock(share_id)? else {
             bail!("share {share_id} is currently in use by syncbox run");
         };
+        self.scan_locked(share_id)
+    }
+
+    fn scan_locked(&self, share_id: ShareId) -> Result<ScanCommandResult> {
         let config = self.paths.load_config(share_id)?;
         self.ensure_directory_isolated_from_data_root(&config_directory(&config)?)?;
         if config.causal
@@ -544,6 +569,23 @@ pub struct RunCommandResult {
 #[derive(Clone, Debug)]
 pub struct RemoveCommandResult {
     pub share_id: ShareId,
+}
+
+#[derive(Debug)]
+pub struct SyncCommandResult {
+    pub shares: Vec<SyncShareResult>,
+}
+
+#[derive(Debug)]
+pub struct SyncShareResult {
+    pub share_id: ShareId,
+    pub outcome: Result<SyncShareMode>,
+}
+
+#[derive(Debug)]
+pub enum SyncShareMode {
+    Triggered,
+    Offline(ScanCommandResult),
 }
 
 #[derive(Clone, Debug)]

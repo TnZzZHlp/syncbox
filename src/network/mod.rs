@@ -132,7 +132,14 @@ pub async fn run(
     let watchers = if once {
         Vec::new()
     } else {
-        start_watchers(&registry, &scan_notify)
+        let mut watchers = start_watchers(&registry, &scan_notify);
+        match lifecycle::start_trigger_watcher(&paths, Arc::clone(&scan_notify)) {
+            Ok(watcher) => watchers.push(watcher),
+            Err(error) => {
+                tracing::warn!(%error, "sync trigger watcher unavailable; using five-second polling");
+            }
+        }
+        watchers
     };
     let result = run_cycles(&endpoint, &registry, once, &scan_notify).await;
     drop(watchers);

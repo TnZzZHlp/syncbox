@@ -20,6 +20,74 @@ fn read_events_do_not_rescan_but_write_events_and_overflow_do() {
     assert!(scan_event_is_relevant(&read.set_flag(Flag::Rescan)));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_scans_missed_changes_on_sync_trigger() {
+    let temporary = TempDir::new().unwrap();
+    let root = temporary.path().join("share");
+    fs::create_dir(&root).unwrap();
+    let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .bind()
+        .await
+        .unwrap();
+    let id = ShareId::random();
+    let share = active_share(&root, Manifest::empty(id, 0), endpoint.id());
+    share
+        .watcher_active
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(scan_active_share(&share).await.unwrap());
+    fs::write(root.join("missed"), "value").unwrap();
+    assert!(!scan_active_share(&share).await.unwrap());
+    let registry = ShareRegistry {
+        shares: Arc::new(HashMap::from([(id, Arc::clone(&share))])),
+    };
+    let notify = Arc::new(Notify::new());
+    let _watcher = start_trigger_watcher(&share.paths, Arc::clone(&notify)).unwrap();
+    share.paths.write_sync_trigger(id).unwrap();
+    timeout(Duration::from_secs(3), notify.notified())
+        .await
+        .unwrap();
+    let shutdown = async {
+        while !share
+            .paths
+            .load_manifest(id)?
+            .entries
+            .contains_key("missed")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    };
+    timeout(
+        Duration::from_secs(3),
+        crate::network::workers::run_share_workers(&endpoint, &registry, &notify, shutdown),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!share.paths.take_sync_trigger(id).unwrap());
+}
+
+#[tokio::test]
+async fn polling_a_sync_trigger_clears_peer_backoff_without_local_changes() {
+    let temporary = TempDir::new().unwrap();
+    let root = temporary.path().join("share");
+    fs::create_dir(&root).unwrap();
+    let id = ShareId::random();
+    let share = active_share(
+        &root,
+        Manifest::empty(id, 0),
+        SecretKey::generate().public(),
+    );
+    let peer = SecretKey::from_bytes(&[42; 32]).public();
+    let mut schedule = PeerSchedule::default();
+    schedule.after_attempt(Instant::now(), 0, None);
+    assert!(!schedule.due(Instant::now(), 0));
+    share.peer_schedule.lock().await.insert(peer, schedule);
+    share.paths.write_sync_trigger(id).unwrap();
+    share.consume_sync_trigger().await.unwrap();
+    assert!(share.peer_schedule.lock().await[&peer].due(Instant::now(), 0));
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn file_changes_wake_a_watched_share() {

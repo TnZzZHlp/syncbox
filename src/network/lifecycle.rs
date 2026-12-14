@@ -26,6 +26,18 @@ use super::{
 pub const MAX_CONCURRENT_SHARES: usize = 4;
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
+pub(super) fn start_trigger_watcher(
+    paths: &crate::storage::DataPaths,
+    scan_notify: Arc<Notify>,
+) -> Result<notify::RecommendedWatcher> {
+    paths.ensure_triggers_dir()?;
+    let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
+        scan_notify.notify_one();
+    })?;
+    watcher.watch(&paths.triggers_dir(), RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
+
 pub fn start_watchers(
     registry: &ShareRegistry,
     scan_notify: &Arc<Notify>,

@@ -155,6 +155,50 @@ impl DataPaths {
         self.locks_dir().join("device-run.lock")
     }
 
+    pub fn triggers_dir(&self) -> PathBuf {
+        self.root.join("triggers")
+    }
+
+    pub fn share_sync_trigger(&self, share_id: ShareId) -> PathBuf {
+        self.triggers_dir().join(format!("{share_id}.trigger"))
+    }
+
+    pub(crate) fn ensure_triggers_dir(&self) -> Result<()> {
+        self.ensure_layout()?;
+        let dir = self.triggers_dir();
+        if dir.is_symlink() {
+            bail!("invalid trigger directory {}", dir.display());
+        }
+        create_secure_dir(&dir)
+    }
+
+    pub fn write_sync_trigger(&self, share_id: ShareId) -> Result<()> {
+        self.ensure_triggers_dir()?;
+        atomic_write(
+            &self.share_sync_trigger(share_id),
+            &rand::rng().random::<u64>().to_le_bytes(),
+            true,
+        )
+    }
+
+    pub fn take_sync_trigger(&self, share_id: ShareId) -> Result<bool> {
+        let dir = self.triggers_dir();
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => bail!("invalid trigger directory {}", dir.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let path = self.share_sync_trigger(share_id);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => {
+                Err(error).with_context(|| format!("unable to consume {}", path.display()))
+            }
+        }
+    }
+
     pub fn ensure_layout(&self) -> Result<()> {
         create_secure_dir(&self.root)?;
         create_secure_dir(&self.identity_dir())?;
@@ -276,6 +320,7 @@ impl DataPaths {
             );
         }
 
+        self.take_sync_trigger(share_id)?;
         let removed = shares.join(format!(
             ".{}-{}-{}.removed",
             share_id,

@@ -2,7 +2,10 @@ use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use syncbox::{app::App, network::InitialSyncStatus};
+use syncbox::{
+    app::{App, SyncShareMode},
+    network::InitialSyncStatus,
+};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -73,6 +76,8 @@ enum Command {
     Id,
     /// Scan one registered shared directory and update its local manifest.
     Scan { share_id: String },
+    #[command(about = "Request background sync or scan offline for one or all shares")]
+    Sync { share_id: Option<String> },
     /// Generate a standalone development `ShareTicket` without registering a share.
     GenerateWorkspace,
     /// Reprint a registered share's access credential.
@@ -196,6 +201,30 @@ fn run() -> Result<()> {
         }
         Command::Id => {
             println!("{}", app.device_id()?);
+        }
+        Command::Sync { share_id } => {
+            let result = app.sync(share_id.as_deref())?;
+            if result.shares.is_empty() {
+                println!("No shared directories registered");
+            }
+            let mut failures = 0;
+            for share in result.shares {
+                let id = share.share_id;
+                match share.outcome {
+                    Ok(SyncShareMode::Triggered) => println!("{id}: Background sync requested"),
+                    Ok(SyncShareMode::Offline(scan)) => println!(
+                        "{id}: Offline scan complete. Files: {}. Changes detected: {}",
+                        scan.files, scan.changed
+                    ),
+                    Err(error) => {
+                        failures += 1;
+                        eprintln!("{id}: Sync failed: {error:#}");
+                    }
+                }
+            }
+            if failures > 0 {
+                anyhow::bail!("Failed to sync {failures} shared directories");
+            }
         }
         Command::Scan { share_id } => {
             let result = app.scan(&share_id)?;
