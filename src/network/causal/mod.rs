@@ -6,7 +6,11 @@ use std::{
 use anyhow::{Result, anyhow};
 
 use crate::{
-    manifest::{Manifest, ScanHashes, current_time_ms, scan_live_manifest},
+    manifest::{
+        Manifest, ScanHashes, current_time_ms,
+        scan::{ScanOutput, hash_file},
+        scan_live_manifest_using,
+    },
     storage::CausalStore,
 };
 
@@ -29,7 +33,7 @@ pub(super) use content::{ContentMismatch, copy_verified_indexed, try_reflink};
 pub(super) use exchange::{Role, synchronize};
 pub(super) use migrate::migrate;
 pub(super) use objects::{ObjectChecks, run_audits};
-pub(super) use replica::resolve;
+pub(super) use replica::{BusyDirectory, resolve};
 
 pub(super) const VERSION: u16 = 4;
 
@@ -40,15 +44,38 @@ fn scan_hashes(share: &ActiveShare) -> Result<std::sync::MutexGuard<'_, ScanHash
         .map_err(|_| anyhow!("causal scan cache lock was poisoned"))
 }
 
-fn read_causal_tree(share: &ActiveShare, root: &Path) -> Result<Manifest> {
+fn read_causal_tree(share: &ActiveShare, root: &Path, baseline: &Manifest) -> Result<ScanOutput> {
+    let mut buffer = vec![0; crate::network::HASH_BUFFER_BYTES];
     let mut hashes = scan_hashes(share)?;
-    scan_live_manifest(
+    let mut output = scan_live_manifest_using(
         root,
-        share.share_id,
+        baseline,
         &share.local_endpoint_id,
         current_time_ms(),
         &mut hashes,
-    )
+        |_, input, _| hash_file(input, &mut buffer),
+    )?;
+    drop(hashes);
+    replica::capture_changes(
+        share,
+        root,
+        baseline,
+        &mut output,
+        &mut content::DeferredObjects::default(),
+    )?;
+    if !output.skipped.is_empty() {
+        let warning = share
+            .watch_scans
+            .lock()
+            .expect("watch scans lock poisoned")
+            .update_deferred(
+                std::time::Instant::now(),
+                &ScanScope::Full,
+                std::mem::take(&mut output.skipped),
+            );
+        super::state::record_scan(share, 0, warning)?;
+    }
+    Ok(output)
 }
 
 #[cfg(any(unix, windows))]

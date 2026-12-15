@@ -1,11 +1,15 @@
-use std::{collections::BTreeSet, path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use notify::{
     EventKind,
     event::{ModifyKind, RenameMode},
 };
 
-use crate::manifest::relative_manifest_path;
+use crate::manifest::{ignore, relative_manifest_path};
 
 use super::scheduling::{FULL_SCAN_INTERVAL, SCAN_QUIET_PERIOD, SYNC_INTERVAL};
 
@@ -21,6 +25,9 @@ pub(super) enum ScanScope {
 #[derive(Default)]
 pub(super) struct WatchScans {
     pending: Option<ScanScope>,
+    deferred: BTreeMap<String, String>,
+    deferred_at: Option<Instant>,
+    backoff: usize,
     deadline: Option<Instant>,
     retry_at: Option<Instant>,
     last_scan: Option<Instant>,
@@ -32,7 +39,12 @@ impl WatchScans {
         self.last_full.is_some()
     }
 
-    pub(super) const fn deadline(&self) -> Option<Instant> {
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.retry_at
+            .or_else(|| self.deadline.into_iter().chain(self.deferred_at).min())
+    }
+
+    pub(super) const fn event_deadline(&self) -> Option<Instant> {
         if self.retry_at.is_some() {
             self.retry_at
         } else {
@@ -56,6 +68,15 @@ impl WatchScans {
             .as_ref()
             .is_ok_and(|event| !event.paths.is_empty() && !scan_event_is_relevant(event))
         {
+            return false;
+        }
+        if event.as_ref().is_ok_and(|event| {
+            !event.need_rescan()
+                && !event.paths.is_empty()
+                && event.paths.iter().all(|path| {
+                    relative_manifest_path(root, path).is_ok_and(|name| ignore::ephemeral(&name))
+                })
+        }) {
             return false;
         }
         if matches!(self.pending, Some(ScanScope::Full))
@@ -85,6 +106,9 @@ impl WatchScans {
                             path
                         };
                         relative_manifest_path(root, path).is_ok_and(|relative| {
+                            if relative == ignore::NAME {
+                                return false;
+                            }
                             paths.insert(relative);
                             paths.len() <= MAX_DIRTY_PATHS
                         })
@@ -113,7 +137,7 @@ impl WatchScans {
         if let Some(retry) = self.retry_at {
             return now >= retry;
         }
-        self.periodic_due(now, watching) || self.deadline.is_some_and(|deadline| now >= deadline)
+        self.periodic_due(now, watching) || self.deadline().is_some_and(|deadline| now >= deadline)
     }
 
     pub(super) fn take(&mut self, now: Instant, watching: bool) -> Option<ScanScope> {
@@ -122,7 +146,19 @@ impl WatchScans {
         }
         self.deadline = None;
         self.retry_at = None;
-        let pending = self.pending.take().unwrap_or_default();
+        let mut pending = self
+            .pending
+            .take()
+            .unwrap_or_else(|| ScanScope::Dirty(BTreeSet::new()));
+        if self.deferred_at.is_some_and(|at| now >= at)
+            && let ScanScope::Dirty(paths) = &mut pending
+        {
+            if self.deferred.contains_key(ignore::NAME) {
+                pending = ScanScope::Full;
+            } else {
+                paths.extend(self.deferred.keys().cloned());
+            }
+        }
         Some(
             if !watching || self.last_full.is_none() || self.periodic_due(now, watching) {
                 ScanScope::Full
@@ -130,6 +166,39 @@ impl WatchScans {
                 pending
             },
         )
+    }
+
+    pub(super) fn update_deferred(
+        &mut self,
+        now: Instant,
+        scope: &ScanScope,
+        skipped: BTreeMap<String, String>,
+    ) -> Option<String> {
+        let due = self.deferred_at.is_some_and(|at| now >= at);
+        match scope {
+            ScanScope::Full => self.deferred.clear(),
+            ScanScope::Dirty(paths) => self.deferred.retain(|name, _| {
+                !paths.contains(name)
+                    && !name
+                        .match_indices('/')
+                        .any(|(i, _)| paths.contains(&name[..i]))
+            }),
+        }
+        self.deferred.extend(skipped);
+        let Some((path, error)) = self.deferred.first_key_value() else {
+            self.deferred_at = None;
+            self.backoff = 0;
+            return None;
+        };
+        if due || self.deferred_at.is_none() {
+            let delays = [5, 15, 30, 60];
+            self.deferred_at = Some(now + Duration::from_secs(delays[self.backoff]));
+            self.backoff = (self.backoff + 1).min(delays.len() - 1);
+        }
+        Some(format!(
+            "skipped {} locked or unstable path(s) ({path}: {error})",
+            self.deferred.len()
+        ))
     }
 
     pub(super) const fn completed(&mut self, now: Instant, full: bool) {

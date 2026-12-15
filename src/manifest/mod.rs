@@ -14,10 +14,11 @@ pub(crate) const PREVIOUS_MANIFEST_FORMAT_VERSION: u16 = 2;
 pub(crate) const LEGACY_MANIFEST_FORMAT_VERSION: u16 = 1;
 
 pub(crate) mod causal;
+pub(crate) mod ignore;
 mod local_file;
 mod model;
 mod path;
-mod scan;
+pub(crate) mod scan;
 mod scan_cache;
 
 pub(crate) use local_file::LocalRoot;

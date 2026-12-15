@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
     path::Path,
@@ -30,7 +30,10 @@ use super::{
 };
 
 mod dirty;
+mod partial;
+use super::ignore;
 pub use dirty::scan_dirty_paths_using;
+pub use partial::{ScanOutput, UnstableFile, restore, transient};
 
 pub(super) fn descendants<T>(entries: &BTreeMap<String, T>, path: &str) -> Vec<String> {
     entries
@@ -49,33 +52,56 @@ pub fn scan_live_manifest(
     hashes: &mut ScanHashes,
 ) -> Result<Manifest> {
     let mut buffer = vec![0; HASH_BUFFER_SIZE];
-    scan_live_manifest_using(root, share, endpoint, now_ms, hashes, |_, file, _| {
-        hash_file(file, &mut buffer)
-    })
+    Ok(scan_live_manifest_using(
+        root,
+        &Manifest::empty(share, now_ms),
+        endpoint,
+        now_ms,
+        hashes,
+        |_, file, _| hash_file(file, &mut buffer),
+    )?
+    .manifest)
 }
 
 pub fn scan_live_manifest_using(
     root: &Path,
-    share: ShareId,
+    baseline: &Manifest,
     endpoint: &EndpointId,
     now_ms: u64,
     hashes: &mut ScanHashes,
     hash: impl FnMut(&str, &mut File, u64) -> Result<String>,
-) -> Result<Manifest> {
+) -> Result<ScanOutput> {
+    let share = baseline.share_id;
     let source = LocalRoot::open(root)?;
     let mut scan = Scanner::new(
         Manifest::empty(share, now_ms),
+        baseline,
         endpoint,
         &source,
         hashes,
         hash,
     );
-    for entry in WalkDir::new(root)
+    scan.load_rules(root, &source)?;
+    let mut walk = WalkDir::new(root)
         .follow_root_links(false)
         .follow_links(false)
-    {
-        let entry =
-            entry.with_context(|| format!("unable to scan local directory {}", root.display()))?;
+        .into_iter();
+    while let Some(entry) = walk.next() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                if let Some(disk) = error.path()
+                    && disk != root
+                    && error.io_error().is_some_and(partial::transient_io)
+                {
+                    let path = relative_manifest_path(root, disk)?;
+                    scan.skip(&path, std::io::Error::from(error).into())?;
+                    continue;
+                }
+                return Err(error)
+                    .with_context(|| format!("unable to scan local directory {}", root.display()));
+            }
+        };
         if entry.path() == root {
             continue;
         }
@@ -84,36 +110,51 @@ pub fn scan_live_manifest_using(
             continue;
         }
         let path = relative_manifest_path(root, entry.path())?;
-        if file_type.is_symlink() {
-            #[cfg(not(windows))]
-            scan.symlink(
-                path,
-                &fs::read_link(entry.path()).with_context(|| {
-                    format!("unable to read symlink {}", entry.path().display())
-                })?,
-            )?;
+        if scan.ignore(&path, file_type.is_dir()) {
+            if file_type.is_dir() {
+                walk.skip_current_dir();
+            }
             continue;
         }
-        let metadata = entry
-            .metadata()
-            .with_context(|| format!("unable to inspect local path {}", entry.path().display()))?;
-        if file_type.is_dir() {
-            scan.directory(path, &metadata)?;
-        } else {
-            scan.file(
-                &path,
-                entry.path(),
-                &metadata,
-                |stable| {
-                    #[cfg(windows)]
-                    if stable {
-                        return source.open_stable_file(&path);
-                    }
-                    let _ = stable;
-                    source.open_file(&path)
-                },
-                || fs::symlink_metadata(entry.path()),
-            )?;
+        let result = (|| {
+            if file_type.is_symlink() {
+                #[cfg(not(windows))]
+                scan.symlink(
+                    path.clone(),
+                    &fs::read_link(entry.path()).with_context(|| {
+                        format!("unable to read symlink {}", entry.path().display())
+                    })?,
+                )?;
+                return Ok(());
+            }
+            let metadata = fs::symlink_metadata(entry.path()).with_context(|| {
+                format!("unable to inspect local path {}", entry.path().display())
+            })?;
+            if file_type.is_dir() {
+                scan.directory(path.clone(), &metadata)?;
+            } else {
+                scan.file(
+                    &path,
+                    entry.path(),
+                    &metadata,
+                    |stable| {
+                        #[cfg(windows)]
+                        if stable {
+                            return source.open_stable_file(&path);
+                        }
+                        let _ = stable;
+                        source.open_file(&path)
+                    },
+                    || fs::symlink_metadata(entry.path()),
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            if file_type.is_dir() {
+                walk.skip_current_dir();
+            }
+            scan.skip(&path, error)?;
         }
     }
     scan.manifest.validate(share)?;
@@ -125,10 +166,17 @@ pub fn scan_live_manifest_using(
     );
     #[cfg(unix)]
     scan.hashes.set_linked(scan.linked);
-    Ok(scan.manifest)
+    Ok(ScanOutput {
+        manifest: scan.manifest,
+        skipped: scan.skipped,
+        protected: scan.protected,
+    })
 }
 
 struct Scanner<'a, H> {
+    baseline: &'a Manifest,
+    skipped: BTreeMap<String, String>,
+    protected: BTreeSet<String>,
     manifest: Manifest,
     version: HlcTimestamp,
     hashes: &'a mut ScanHashes,
@@ -147,6 +195,7 @@ struct Scanner<'a, H> {
 impl<'a, H: FnMut(&str, &mut File, u64) -> Result<String>> Scanner<'a, H> {
     fn new(
         manifest: Manifest,
+        baseline: &'a Manifest,
         endpoint: &EndpointId,
         source: &'a LocalRoot,
         hashes: &'a mut ScanHashes,
@@ -155,6 +204,9 @@ impl<'a, H: FnMut(&str, &mut File, u64) -> Result<String>> Scanner<'a, H> {
         let _ = source;
         Self {
             manifest,
+            baseline,
+            skipped: BTreeMap::new(),
+            protected: BTreeSet::new(),
             version: HlcTimestamp {
                 wall_ms: 0,
                 counter: 0,
@@ -264,10 +316,7 @@ impl<'a, H: FnMut(&str, &mut File, u64) -> Result<String>> Scanner<'a, H> {
             if let Some(stamp) = stamp
                 && ScanStamp::new(&restat()?) != Some(stamp)
             {
-                bail!(
-                    "local file changed while it was being scanned: {}",
-                    disk.display()
-                );
+                bail!(UnstableFile);
             }
             #[cfg(windows)]
             let cacheable = {
@@ -326,10 +375,7 @@ fn hash_stable_file(
             return Ok((first_size, first_modified, hash, first_permissions));
         }
     }
-    bail!(
-        "local file changed while it was being scanned: {}",
-        path.display()
-    )
+    bail!(UnstableFile)
 }
 
 pub fn hash_file(mut input: impl Read, buffer: &mut [u8]) -> Result<String> {

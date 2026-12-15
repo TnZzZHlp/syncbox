@@ -16,16 +16,16 @@ use crate::manifest::causal::validate_path;
 
 pub fn scan_dirty_paths_using(
     root: &Path,
-    mut baseline: Manifest,
+    baseline: &Manifest,
     endpoint: &EndpointId,
     now_ms: u64,
     paths: &BTreeSet<String>,
     hashes: &mut ScanHashes,
     hash: impl FnMut(&str, &mut File, u64) -> Result<String>,
-) -> Result<Manifest> {
+) -> Result<super::ScanOutput> {
     ensure!(!paths.is_empty(), "no paths for targeted scan");
     #[cfg(any(windows, target_os = "macos"))]
-    check_spellings(&baseline, paths)?;
+    check_spellings(baseline, paths)?;
     let source = LocalRoot::open(root)?;
     #[cfg(unix)]
     let directory = source.scan_directory_handle();
@@ -37,8 +37,9 @@ pub fn scan_dirty_paths_using(
         directory,
         disk: root,
     };
-    baseline.scanned_at_ms = now_ms;
-    let mut scan = Scanner::new(baseline, endpoint, &source, hashes, hash);
+    let mut scan = Scanner::new(baseline.clone(), baseline, endpoint, &source, hashes, hash);
+    scan.manifest.scanned_at_ms = now_ms;
+    scan.load_rules(root, &source)?;
     let mut covered = BTreeSet::new();
     for path in paths {
         validate_path(path)?;
@@ -58,7 +59,11 @@ pub fn scan_dirty_paths_using(
         &scan.manifest.entries,
         &covered,
     );
-    Ok(scan.manifest)
+    Ok(super::ScanOutput {
+        manifest: scan.manifest,
+        skipped: scan.skipped,
+        protected: scan.protected,
+    })
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -87,7 +92,7 @@ fn parents_inclusive(path: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn remove_subtree<T>(entries: &mut BTreeMap<String, T>, path: &str) {
+pub(super) fn remove_subtree<T>(entries: &mut BTreeMap<String, T>, path: &str) {
     entries.remove(path);
     for child in descendants(entries, path) {
         entries.remove(&child);
@@ -112,15 +117,31 @@ impl Location<'_> {
             .map_or((path, None), |(name, child)| (name, Some(child)));
         let disk = self.disk.join(name);
         let relative = relative_manifest_path(root, &disk)?;
+        if child.is_some()
+            && scan.manifest.directories.contains_key(&relative)
+            && scan.ignore(&relative, true)
+        {
+            covered.insert(relative);
+            return Ok(());
+        }
         if let Some(child) = child
             && scan.manifest.directories.contains_key(&relative)
-            && let Some(directory) = self.open_child_dir(name, &disk)?
         {
-            return Location {
-                directory: &directory,
-                disk: &disk,
+            match self.open_child_dir(name, &disk) {
+                Ok(Some(directory)) => {
+                    return Location {
+                        directory: &directory,
+                        disk: &disk,
+                    }
+                    .scan_dirty(root, child, scan, covered);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    scan.skip(&relative, error)?;
+                    covered.insert(relative);
+                    return Ok(());
+                }
             }
-            .scan_dirty(root, child, scan, covered);
         }
         #[cfg(unix)]
         ensure!(
@@ -130,7 +151,7 @@ impl Location<'_> {
         remove_subtree(&mut scan.manifest.entries, &relative);
         remove_subtree(&mut scan.manifest.directories, &relative);
         remove_subtree(&mut scan.manifest.symlinks, &relative);
-        self.scan_node(root, name, &disk, relative.clone(), scan)?;
+        self.scan_node(root, name, &disk, &relative, false, scan)?;
         covered.insert(relative);
         Ok(())
     }
@@ -140,42 +161,63 @@ impl Location<'_> {
         root: &Path,
         name: &str,
         disk: &Path,
-        relative: String,
+        relative: &str,
+        enumerated: bool,
         scan: &mut Scanner<'_, H>,
     ) -> Result<()> {
-        match self.kind(name, disk)? {
-            Node::Directory => {
-                let directory = self
-                    .open_child_dir(name, disk)?
-                    .context("dirty directory disappeared")?;
-                scan.directory(relative, &directory.metadata()?)?;
-                let child = Location {
-                    directory: &directory,
-                    disk,
-                };
-                child.children(|name| {
-                    let path = disk.join(name);
-                    child.scan_node(
-                        root,
-                        name,
-                        &path,
-                        relative_manifest_path(root, &path)?,
-                        scan,
+        let result = (|| {
+            let kind = match self.kind(name, disk) {
+                Ok(kind) => kind,
+                Err(error)
+                    if super::partial::transient_io(&error) && scan.ignore(relative, false) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if !matches!(kind, Node::Missing)
+                && scan.ignore(relative, matches!(kind, Node::Directory))
+            {
+                return Ok(());
+            }
+            match kind {
+                Node::Directory => {
+                    let directory = self
+                        .open_child_dir(name, disk)?
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                    scan.directory(relative.to_owned(), &directory.metadata()?)?;
+                    let child = Location {
+                        directory: &directory,
+                        disk,
+                    };
+                    child.children(|name| {
+                        let path = disk.join(name);
+                        child.scan_node(
+                            root,
+                            name,
+                            &path,
+                            &relative_manifest_path(root, &path)?,
+                            true,
+                            scan,
+                        )
+                    })
+                }
+                Node::File => self.scan_file(name, disk, relative, scan),
+                #[cfg(unix)]
+                Node::Symlink => {
+                    use std::os::unix::ffi::OsStrExt as _;
+                    let target = rustix::fs::readlinkat(self.directory, name, Vec::new())
+                        .map_err(io::Error::from)?;
+                    scan.symlink(
+                        relative.to_owned(),
+                        Path::new(std::ffi::OsStr::from_bytes(target.as_bytes())),
                     )
-                })
+                }
+                Node::Missing if enumerated => Err(io::Error::from(io::ErrorKind::NotFound).into()),
+                Node::Missing | Node::Other => Ok(()),
             }
-            Node::File => self.scan_file(name, disk, &relative, scan),
-            #[cfg(unix)]
-            Node::Symlink => {
-                use std::os::unix::ffi::OsStrExt as _;
-                let target = rustix::fs::readlinkat(self.directory, name, Vec::new())?;
-                scan.symlink(
-                    relative,
-                    Path::new(std::ffi::OsStr::from_bytes(target.as_bytes())),
-                )
-            }
-            Node::Other => Ok(()),
-        }
+        })();
+        result.or_else(|error| scan.skip(relative, error))
     }
 
     #[cfg(unix)]
@@ -196,13 +238,13 @@ impl Location<'_> {
             )
             .map(File::from)
         };
-        let metadata = open()?.metadata()?;
+        let metadata = open().map_err(io::Error::from)?.metadata()?;
         ensure!(metadata.is_file(), "dirty path is no longer a regular file");
         scan.file(
             path,
             disk,
             &metadata,
-            |_| Ok(open()?),
+            |_| Ok(open().map_err(io::Error::from)?),
             || open()?.metadata(),
         )
     }
@@ -233,6 +275,7 @@ impl Location<'_> {
 }
 
 enum Node {
+    Missing,
     Directory,
     File,
     #[cfg(unix)]
@@ -251,12 +294,12 @@ impl Location<'_> {
                 FileType::Symlink => Node::Symlink,
                 _ => Node::Other,
             }),
-            Err(rustix::io::Errno::NOENT) => Ok(Node::Other),
+            Err(rustix::io::Errno::NOENT) => Ok(Node::Missing),
             Err(error) => Err(error.into()),
         }
     }
 
-    fn open_child_dir(&self, name: &str, _disk: &Path) -> io::Result<Option<File>> {
+    fn open_child_dir(&self, name: &str, _disk: &Path) -> Result<Option<File>> {
         use rustix::fs::{Mode, OFlags, openat};
         match openat(
             self.directory,
@@ -268,7 +311,7 @@ impl Location<'_> {
             Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
                 Ok(None)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(io::Error::from(error).into()),
         }
     }
 
@@ -302,7 +345,7 @@ impl Location<'_> {
             Ok(metadata) if metadata.is_dir() => Ok(Node::Directory),
             Ok(metadata) if metadata.is_file() => Ok(Node::File),
             Ok(_) => Ok(Node::Other),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Node::Other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Node::Missing),
             Err(error) => Err(error),
         }
     }

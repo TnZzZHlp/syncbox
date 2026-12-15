@@ -143,6 +143,14 @@ Forgetting a peer does not remove its writer history. Causal state is limited to
 versions, 64 MiB of encoded metadata, and 4,096 historical writers; exceeding a limit stops the
 operation rather than discarding causal evidence.
 
+## Locked and ignored files
+
+Locked or changing files are deferred without deleting their last synced versions. Other changes still sync. With a watcher, Syncbox retries deferred paths after 5, 15, 30 and then 60 seconds. `syncbox status` reports skipped paths and scan failures until recovery.
+
+Syncbox skips Office owner files such as `~$report.xlsx` and LibreOffice locks such as `.~lock.report.ods#`. For more exclusions, place a UTF-8 `.syncboxignore` (up to 64 KiB) at the share root. Syncbox never generates it; it syncs like any other file unless excluded.
+
+Use one pattern per line. Blank lines and `#` comments are ignored. `*.tmp` matches any basename, `/build/` only the root build directory, and `reports/**/draft?.txt` any matching file under reports. Later `!` rules undo earlier matches, but cannot re-include children of a pruned directory. Adding a rule does not delete existing synced copies.
+
 ## State layout
 
 Syncbox stores state under `/var/lib/syncbox` on Unix and `%LOCALAPPDATA%\syncbox` on Windows, unless `SYNCBOX_DATA_DIR` specifies an absolute path. The global device identity is stored at `identity/device.key`. Share-specific records are stored below `shares/<share_id>/`, and locks are stored below `locks/`. Syncbox does not create `.syncbox` or other state files inside synchronized directories.

@@ -113,9 +113,15 @@ mod unix {
         while let Some(name) = parts.next() {
             let dir = parent.as_ref().unwrap_or(root);
             if parts.peek().is_none() {
-                return Ok(openat(dir, name, FILE, Mode::empty())?.into());
+                return Ok(openat(dir, name, FILE, Mode::empty())
+                    .map_err(std::io::Error::from)?
+                    .into());
             }
-            parent = Some(openat(dir, name, DIR, Mode::empty())?.into());
+            parent = Some(
+                openat(dir, name, DIR, Mode::empty())
+                    .map_err(std::io::Error::from)?
+                    .into(),
+            );
         }
         bail!("missing local file name")
     }
@@ -132,7 +138,7 @@ mod windows {
     use anyhow::{Context, Result, ensure};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     pub(super) fn open(path: &Path, directory: bool, deny_write: bool) -> Result<File> {
@@ -149,7 +155,7 @@ mod windows {
         };
         let file = OpenOptions::new()
             .read(true)
-            .share_mode(share_mode)
+            .share_mode(share_mode | FILE_SHARE_DELETE)
             .custom_flags(flags)
             .open(path)
             .with_context(|| format!("unable to open {}", path.display()))?;

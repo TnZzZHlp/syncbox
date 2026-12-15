@@ -6,6 +6,37 @@ use crate::{
     storage::Installation,
 };
 
+#[test]
+fn ignoring_a_tracked_file_preserves_its_causal_version_until_unignored() {
+    use crate::network::{causal::scan_watched, watch_scans::ScanScope};
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("share");
+    fs::create_dir(&root).unwrap();
+    let id = ShareId::random();
+    let share = active_share(
+        &root,
+        Manifest::empty(id, 0),
+        SecretKey::generate().public(),
+    );
+    let tracked = root.join("tracked");
+    fs::write(&tracked, "original").unwrap();
+    scan_locked(&share).unwrap();
+    let state = || share.paths.load_causal(id).unwrap().state;
+    let before = state();
+    fs::write(root.join(".syncboxignore"), "tracked").unwrap();
+    fs::write(&tracked, "ignored").unwrap();
+    scan_locked(&share).unwrap();
+    assert_eq!(state().entries["tracked"], before.entries["tracked"]);
+    fs::write(root.join("new"), "indexed").unwrap();
+    let paths = ["new", "tracked"].map(str::to_owned).into();
+    assert!(!scan_watched(&share, &ScanScope::Dirty(paths)).unwrap());
+    assert!(state().entries.contains_key("new"));
+    assert_eq!(state().entries["tracked"], before.entries["tracked"]);
+    fs::remove_file(root.join(".syncboxignore")).unwrap();
+    scan_locked(&share).unwrap();
+    assert_ne!(state().entries["tracked"], before.entries["tracked"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn returning_peer_does_not_republish_observed_deletions_but_keeps_its_edits() {
     use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets};

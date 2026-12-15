@@ -6,6 +6,100 @@ async fn run_blocking_falls_back_without_panicking() {
     assert_eq!(run_blocking(|| 42), 42);
 }
 
+#[tokio::test]
+async fn scan_errors_degrade_status_until_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("share");
+    fs::create_dir(&root).unwrap();
+    let id = ShareId::random();
+    let share = active_share(
+        &root,
+        Manifest::empty(id, 0),
+        SecretKey::generate().public(),
+    );
+    let app = crate::app::App::with_paths(share.paths.clone());
+    app.device_id().unwrap();
+    let _lock = share.paths.acquire_share_lock(id).unwrap();
+    let status = || app.status(Some(&id.to_string())).unwrap().shares.remove(0);
+    fs::write(root.join(".syncboxignore"), vec![b'x'; 65537]).unwrap();
+    assert!(scan_active_share(&share).await.is_err());
+    let report = status();
+    assert_eq!(report.runtime, "degraded");
+    assert_eq!(report.health, "error");
+    assert!(report.last_error.unwrap().contains("64 KiB"));
+    record_scan(&share, 1, Some("skipped 1 locked file".to_owned())).unwrap();
+    assert_eq!(
+        status().last_error.as_deref(),
+        Some("skipped 1 locked file")
+    );
+    assert_eq!(status().pending_updates, 1);
+    record_scan_error(&share, &format!("{}é", "abc".repeat(1365))).unwrap();
+    assert_eq!(status().last_error.unwrap().len(), 4095);
+    fs::remove_file(root.join(".syncboxignore")).unwrap();
+    share
+        .watch_scans
+        .lock()
+        .unwrap()
+        .request_full_scan(Instant::now());
+    assert!(scan_active_share(&share).await.unwrap());
+    assert!(status().last_error.is_none());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn sharing_violation_preserves_tracked_file_and_syncs_sibling() {
+    use crate::network::causal;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("share");
+    fs::create_dir(&root).unwrap();
+    let id = ShareId::random();
+    let share = active_share(
+        &root,
+        Manifest::empty(id, 0),
+        SecretKey::generate().public(),
+    );
+    let path = root.join("locked");
+    fs::write(&path, "before").unwrap();
+    causal::scan_locked(&share).unwrap();
+    fs::write(&path, "after").unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    fs::write(root.join("sibling"), "new").unwrap();
+    assert!(scan_active_share(&share).await.unwrap());
+    let manifest = share.paths.load_manifest(id).unwrap();
+    assert_eq!(manifest.entries["locked"].size, 6);
+    assert!(manifest.entries.contains_key("sibling"));
+    assert!(
+        share
+            .paths
+            .load_runtime_status(id)
+            .unwrap()
+            .unwrap()
+            .scan_error
+            .unwrap()
+            .contains("locked")
+    );
+    drop(lock);
+    causal::scan_locked(&share).unwrap();
+    assert_eq!(
+        share.paths.load_manifest(id).unwrap().entries["locked"].size,
+        5
+    );
+    assert!(
+        share
+            .paths
+            .load_runtime_status(id)
+            .unwrap()
+            .unwrap()
+            .scan_error
+            .is_none()
+    );
+}
+
 #[test]
 fn read_events_do_not_rescan_but_write_events_and_overflow_do() {
     use notify::{

@@ -9,6 +9,7 @@ pub type Entries = BTreeMap<String, (ScanStamp, String)>;
 
 #[derive(Default)]
 pub struct ScanHashes {
+    pub(super) rules: super::ignore::Rules,
     entries: Entries,
     #[cfg(unix)]
     linked: BTreeSet<String>,

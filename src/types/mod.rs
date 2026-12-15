@@ -629,8 +629,9 @@ impl RuntimeStatus {
         }
         if self
             .last_error
-            .as_ref()
-            .is_some_and(|message| message.len() > 4096)
+            .iter()
+            .chain(&self.scan_error)
+            .any(|message| message.len() > 4096)
         {
             bail!("runtime status error message is too long");
         }

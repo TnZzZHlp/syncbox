@@ -336,6 +336,9 @@ pub async fn scan_active_share(share: &Arc<ActiveShare>) -> Result<bool> {
         }
         Err(error) => {
             scans().retry(Instant::now());
+            if !error.is::<super::causal::BusyDirectory>() {
+                super::state::record_scan_error(share, &format!("{error:#}"))?;
+            }
             Err(error)
         }
     }

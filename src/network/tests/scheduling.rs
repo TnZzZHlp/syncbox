@@ -6,6 +6,65 @@ use notify::{
 };
 
 #[test]
+fn deferred_paths_back_off_without_delaying_other_events() {
+    let mut scans = WatchScans::default();
+    let mut now = Instant::now();
+    let root = Path::new("share");
+    let skipped = || [("locked".to_owned(), "busy".to_owned())].into();
+    scans.completed(now, true);
+    scans.update_deferred(now, &ScanScope::Full, skipped());
+    for seconds in [5, 15, 30, 60, 60] {
+        let retry = now + Duration::from_secs(seconds);
+        assert_eq!(scans.deadline(), Some(retry));
+        let event = Ok(Event::new(EventKind::Any).add_path(root.join("other")));
+        assert!(scans.record(root, &event, now));
+        let early = scans.deadline().unwrap();
+        assert!(early < retry);
+        let scope = scans.take(early, true).unwrap();
+        assert!(
+            matches!(&scope,ScanScope::Dirty(paths) if paths.contains("other") && paths.len()==1)
+        );
+        assert!(
+            scans
+                .update_deferred(early, &scope, std::collections::BTreeMap::new())
+                .is_some()
+        );
+        let scope = scans.take(retry, true).unwrap();
+        assert!(
+            matches!(&scope,ScanScope::Dirty(paths) if paths.contains("locked") && paths.len()==1)
+        );
+        scans.update_deferred(retry, &scope, skipped());
+        now = retry;
+    }
+    let retry = scans.deadline().unwrap();
+    let scope = scans.take(retry, true).unwrap();
+    assert!(
+        scans
+            .update_deferred(retry, &scope, std::collections::BTreeMap::new())
+            .is_none()
+    );
+    assert!(scans.deadline().is_none());
+    scans.update_deferred(retry, &scope, skipped());
+    assert_eq!(scans.deadline(), Some(retry + Duration::from_secs(5)));
+}
+
+#[test]
+fn ignore_changes_force_full_scans_but_office_locks_do_not_wake_scans() {
+    let root = Path::new("share");
+    let mut scans = WatchScans::default();
+    let now = Instant::now();
+    scans.completed(now, true);
+    let event = |name: &str| Ok(Event::new(EventKind::Any).add_path(root.join(name)));
+    assert!(!scans.record(root, &event("~$book.xlsx"), now));
+    assert!(scans.deadline().is_none());
+    assert!(scans.record(root, &event(".syncboxignore"), now));
+    assert!(matches!(
+        scans.take(scans.deadline().unwrap(), true),
+        Some(ScanScope::Full)
+    ));
+}
+
+#[test]
 fn requested_full_scan_bypasses_a_recent_watched_scan() {
     let mut scans = WatchScans::default();
     let now = Instant::now();

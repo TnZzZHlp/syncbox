@@ -10,7 +10,9 @@ use crate::{
     manifest::{
         LocalRoot, Manifest,
         causal::{LocalPaths, Resolution, State, Value, with_wire_spellings},
-        current_time_ms, scan_dirty_paths_using, scan_live_manifest_using,
+        current_time_ms,
+        scan::{ScanOutput, UnstableFile, restore, transient},
+        scan_dirty_paths_using, scan_live_manifest_using,
     },
     storage::{CausalStore, Installation},
     types::ShareId,
@@ -116,11 +118,16 @@ fn recover_verified(
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("file changes arrived during scan; waiting for a quiet directory")]
+pub(in crate::network) struct BusyDirectory;
+
 #[derive(Default)]
 pub(in crate::network) struct ScanOutcome {
     pub changes: usize,
     pub unchanged_files: Option<usize>,
     pub full_scan: bool,
+    protected: BTreeSet<String>,
 }
 
 pub(super) fn scan(
@@ -149,35 +156,43 @@ fn scan_with_snapshot(
     let projection = store.state.project(share.local_endpoint_id);
     let projected_paths = LocalPaths::new(&projection.manifest)?;
     let mut deferred = DeferredObjects::default();
-    let (actual, full_scan) = {
+    let (mut output, full_scan) = {
         let mut hashes = super::scan_hashes(share)?;
         let mut buffer = vec![0; crate::network::HASH_BUFFER_BYTES];
-        let mut hash =
-            |path: &str, input: &mut File, size, deferred: Option<&mut DeferredObjects>| {
-                let previous = projected_paths
-                    .find(path)
-                    .and_then(|path| projection.manifest.entries.get(path))
-                    .filter(|entry| entry.size == size)
-                    .map(|entry| entry.sha256.as_str());
-                #[cfg(unix)]
-                if compare_previous
-                    && size > buffer.len() as u64
-                    && let Some(hash) = previous
-                    && share
-                        .causal_object_checks
-                        .matches_verified(share, hash, size, input)?
-                        == Some(true)
-                {
-                    return Ok(hash.to_owned());
+        let mut hash = |path: &str,
+                        input: &mut File,
+                        size,
+                        deferred: Option<&mut DeferredObjects>| {
+            let previous = projected_paths
+                .find(path)
+                .and_then(|path| projection.manifest.entries.get(path))
+                .filter(|entry| entry.size == size)
+                .map(|entry| entry.sha256.as_str());
+            #[cfg(unix)]
+            if compare_previous
+                && size > buffer.len() as u64
+                && let Some(hash) = previous
+                && share
+                    .causal_object_checks
+                    .matches_verified(share, hash, size, input)?
+                    == Some(true)
+            {
+                return Ok(hash.to_owned());
+            }
+            capture_scanned(share, input, size, previous, &mut buffer, deferred).map_err(|error| {
+                if error.is::<super::content::ContentMismatch>() {
+                    UnstableFile.into()
+                } else {
+                    error
                 }
-                capture_scanned(share, input, size, previous, &mut buffer, deferred)
-            };
+            })
+        };
         let now = current_time_ms();
         let dirty_scan = match scope {
             ScanScope::Dirty(paths) if !recovered => {
                 match scan_dirty_paths_using(
                     &root,
-                    projection.manifest.clone(),
+                    &projection.manifest,
                     &share.local_endpoint_id,
                     now,
                     paths,
@@ -199,7 +214,7 @@ fn scan_with_snapshot(
             None => (
                 scan_live_manifest_using(
                     &root,
-                    share.share_id,
+                    &projection.manifest,
                     &share.local_endpoint_id,
                     now,
                     &mut hashes,
@@ -210,6 +225,18 @@ fn scan_with_snapshot(
         }
     };
     tracing::debug!(elapsed = ?started.elapsed(), compare_previous, full_scan, "causal directory scanned");
+    capture_changes(
+        share,
+        &root,
+        &projection.manifest,
+        &mut output,
+        &mut deferred,
+    )?;
+    let ScanOutput {
+        manifest: actual,
+        skipped,
+        protected,
+    } = output;
     let actual_paths = LocalPaths::new(&actual)?;
     let mut touched = (!full_scan).then(BTreeSet::new);
     let mut changes = 0;
@@ -224,9 +251,6 @@ fn scan_with_snapshot(
         let value = Value::at(&actual, path);
         if values_match(value.as_ref(), before.as_ref()) {
             continue;
-        }
-        if !deferred.publish(share, value.as_ref())? {
-            capture_object(share, &root, path, value.as_ref())?;
         }
         if let (Some(touched), Some(Value::File { sha256, .. })) = (&mut touched, &value) {
             touched.insert(sha256.clone());
@@ -243,9 +267,12 @@ fn scan_with_snapshot(
     let snapshot = if changes > 0 {
         ensure!(
             share
-                .scan_deadline()
+                .watch_scans
+                .lock()
+                .expect("watch scans lock poisoned")
+                .event_deadline()
                 .is_none_or(|deadline| deadline <= started),
-            "file changes arrived during scan; waiting for a quiet directory"
+            BusyDirectory
         );
         share.causal_objects_dirty.store(true, Ordering::Release);
         commit(share, store, actual, None, None, touched.as_ref())?;
@@ -258,12 +285,22 @@ fn scan_with_snapshot(
         super::persist_scan_hashes(share)?;
         Some(actual)
     };
-    record_scan(share, changes)?;
+    let warning = share
+        .watch_scans
+        .lock()
+        .expect("watch scans lock poisoned")
+        .update_deferred(
+            std::time::Instant::now(),
+            if full_scan { &ScanScope::Full } else { scope },
+            skipped,
+        );
+    record_scan(share, changes, warning)?;
     Ok((
         ScanOutcome {
             changes,
             unchanged_files: (changes == 0).then_some(projection.manifest.entries.len()),
             full_scan,
+            protected,
         },
         snapshot,
     ))
@@ -275,11 +312,15 @@ pub(super) fn bootstrap_migration(share: &Arc<ActiveShare>) -> Result<()> {
         return Ok(());
     }
     let root = share.local_root()?;
-    let actual = read_causal_tree(share, &root)?;
+    let actual = read_causal_tree(
+        share,
+        &root,
+        &Manifest::empty(share.share_id, current_time_ms()),
+    )?
+    .manifest;
     let observed = store.state.clone();
     for path in actual.paths() {
         let value = Value::at(&actual, path);
-        capture_object(share, &root, path, value.as_ref())?;
         store.state.change(store.writer, path, None, value)?;
     }
     store.ready = true;
@@ -307,12 +348,19 @@ pub(super) fn merge(
     if store.ready && store.installing.is_none() && store.state.merge(remote)? == store.state {
         return Ok(false);
     }
-    let (_, snapshot) = scan_with_snapshot(share, store, true, &ScanScope::Full)?;
+    let (outcome, snapshot) = scan_with_snapshot(share, store, true, &ScanScope::Full)?;
     let merged = store.state.merge(remote)?;
     if store.ready && merged == store.state {
         return Ok(false);
     }
     let before = store.state.project(share.local_endpoint_id).manifest;
+    if !outcome.protected.is_empty() {
+        super::materialize::check_protected(
+            &before,
+            &merged.project(share.local_endpoint_id).manifest,
+            &outcome.protected,
+        )?;
+    }
     let observed = std::mem::replace(&mut store.state, merged);
     store.ready = true;
     store.migration_pending = false;
@@ -454,7 +502,6 @@ fn reconcile(
     target: &Manifest,
     actual: &Manifest,
 ) -> Result<bool> {
-    let root = share.local_root()?;
     let observed = pending.observed.project(share.local_endpoint_id);
     let observed_paths = LocalPaths::new(&observed.manifest)?;
     let before_paths = LocalPaths::new(&pending.before)?;
@@ -492,7 +539,6 @@ fn reconcile(
         let disk_path = actual_paths.find(path).unwrap_or(path);
         if let Some(value) = value {
             let wire_path = observed_paths.reconciled_wire_path(disk_path, &target_paths, &value);
-            capture_object(share, &root, disk_path, Some(&value))?;
             let old = store
                 .state
                 .reconciled_version_at(
@@ -522,26 +568,69 @@ fn reconcile(
     Ok(changed)
 }
 
-fn capture_object(
+pub(super) fn capture_changes(
     share: &ActiveShare,
     root: &std::path::Path,
-    path: &str,
-    value: Option<&Value>,
+    baseline: &Manifest,
+    output: &mut ScanOutput,
+    deferred: &mut DeferredObjects,
 ) -> Result<()> {
-    if let Some(Value::File { size, sha256, .. }) = value
-        && !share.causal_object_checks.has(share, sha256, *size)?
-    {
-        let input = LocalRoot::open(root)?.open_file(path)?;
-        let index = share
-            .causal_object_checks
-            .write_verified(share, sha256, |output| {
-                copy_verified_indexed(input, output, *size, sha256)
-            })?;
-        if let Some(index) = index {
-            share
-                .paths
-                .save_object_index(share.share_id, sha256, &index);
+    let previous = LocalPaths::new(baseline)?;
+    let mut failed = Vec::new();
+    let mut source = None;
+    for (path, entry) in &output.manifest.entries {
+        if previous
+            .find(path)
+            .and_then(|name| baseline.entries.get(name))
+            .is_some_and(|old| old.sha256 == entry.sha256 && old.size == entry.size)
+        {
+            continue;
         }
+        let value = Value::at(&output.manifest, path);
+        if deferred.publish(share, value.as_ref())?
+            || share
+                .causal_object_checks
+                .has(share, &entry.sha256, entry.size)?
+        {
+            continue;
+        }
+        let source = match &source {
+            Some(root) => root,
+            None => source.insert(LocalRoot::open(root)?),
+        };
+        if let Err(error) = capture_object(share, source, path, &entry.sha256, entry.size) {
+            if !transient(&error) && !error.is::<super::content::ContentMismatch>() {
+                return Err(error);
+            }
+            tracing::warn!(path, error = %format_args!("{error:#}"), "deferring local capture");
+            output.skipped.insert(path.clone(), format!("{error:#}"));
+            failed.push(path.clone());
+        }
+    }
+    for path in failed {
+        restore(&mut output.manifest, baseline, &path);
+        output.protected.insert(path);
+    }
+    Ok(())
+}
+
+fn capture_object(
+    share: &ActiveShare,
+    source: &LocalRoot,
+    path: &str,
+    sha256: &str,
+    size: u64,
+) -> Result<()> {
+    let input = source.open_file(path)?;
+    let index = share
+        .causal_object_checks
+        .write_verified(share, sha256, |output| {
+            copy_verified_indexed(input, output, size, sha256)
+        })?;
+    if let Some(index) = index {
+        share
+            .paths
+            .save_object_index(share.share_id, sha256, &index);
     }
     Ok(())
 }

@@ -1,4 +1,140 @@
 use super::*;
+use crate::manifest::scan::{UnstableFile, hash_file, transient};
+
+#[test]
+fn only_transient_file_errors_are_recoverable() {
+    use std::io::{Error, ErrorKind};
+    for (error, expected) in [
+        (Error::from(ErrorKind::PermissionDenied), false),
+        (Error::from(ErrorKind::NotFound), true),
+        (Error::from_raw_os_error(32), cfg!(windows)),
+        (Error::from_raw_os_error(33), cfg!(windows)),
+        (Error::other("lock"), false),
+    ] {
+        assert_eq!(
+            transient(&anyhow::Error::new(error).context("opening")),
+            expected
+        );
+    }
+    assert!(transient(
+        &anyhow::Error::new(UnstableFile).context("hashing")
+    ));
+}
+
+#[test]
+fn partial_scans_retain_locked_files_and_index_siblings() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let endpoint = SecretKey::generate().public();
+    let mut hashes = ScanHashes::default();
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("dir/old"), "before").unwrap();
+    let before = scan_live_manifest(
+        &root,
+        ShareId::random(),
+        &endpoint,
+        current_time_ms() + 3000,
+        &mut hashes,
+    )
+    .unwrap();
+    let cached = hashes.contains("dir/old");
+    for name in ["old", "new", "sibling"] {
+        fs::write(root.join("dir").join(name), "after").unwrap();
+    }
+    let paths = ["dir".to_owned()].into();
+    let hash = |path: &str, input: &mut fs::File, _| match path {
+        "dir/old" => Err(anyhow::Error::new(UnstableFile)),
+        "dir/new" => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+        _ => hash_file(input, &mut [0; 64]),
+    };
+    for dirty in [false, true] {
+        let result = if dirty {
+            scan_dirty_paths_using(&root, &before, &endpoint, 0, &paths, &mut hashes, hash)
+        } else {
+            scan_live_manifest_using(&root, &before, &endpoint, 0, &mut hashes, hash)
+        }
+        .unwrap();
+        assert_eq!(result.skipped.len(), 2);
+        assert_eq!(
+            result.manifest.entries["dir/old"],
+            before.entries["dir/old"]
+        );
+        assert_eq!(hashes.contains("dir/old"), cached);
+        assert!(!result.manifest.entries.contains_key("dir/new"));
+        assert!(result.manifest.entries.contains_key("dir/sibling"));
+        assert!(result.manifest.tombstones.is_empty());
+    }
+    let ok = scan_dirty_paths_using(
+        &root,
+        &before,
+        &endpoint,
+        0,
+        &paths,
+        &mut hashes,
+        |_, file, _| hash_file(file, &mut [0; 64]),
+    )
+    .unwrap();
+    assert!(ok.skipped.is_empty());
+    assert_eq!(ok.manifest.entries.len(), 3);
+    assert_eq!(ok.manifest.entries["dir/old"].size, 5);
+}
+
+#[test]
+fn ignored_subtrees_preserve_projection_without_hashing() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let endpoint = SecretKey::generate().public();
+    let mut hashes = ScanHashes::default();
+    fs::create_dir(root.join("cache")).unwrap();
+    fs::write(root.join("cache/file"), "original").unwrap();
+    let before = scan_live_manifest(&root, ShareId::random(), &endpoint, 0, &mut hashes).unwrap();
+    fs::write(root.join(".syncboxignore"), "cache/\n*.tmp").unwrap();
+    for path in ["cache/file", "cache/new", "~$report.xlsx", "new.tmp"] {
+        fs::write(root.join(path), "changed").unwrap();
+    }
+    let hash = |path: &str, file: &mut fs::File, _| {
+        assert_eq!(path, ".syncboxignore");
+        hash_file(file, &mut [0; 64])
+    };
+    let paths = ["cache/file", "new.tmp", "~$report.xlsx", ".syncboxignore"]
+        .map(str::to_owned)
+        .into();
+    for output in [
+        scan_live_manifest_using(&root, &before, &endpoint, 0, &mut hashes, hash).unwrap(),
+        scan_dirty_paths_using(&root, &before, &endpoint, 0, &paths, &mut hashes, hash).unwrap(),
+    ] {
+        assert!(output.skipped.is_empty());
+        assert_eq!(output.manifest.entries.len(), 2);
+        assert_eq!(
+            output.manifest.entries["cache/file"],
+            before.entries["cache/file"]
+        );
+    }
+    fs::write(root.join("tracked.tmp"), "before").unwrap();
+    fs::remove_file(root.join(".syncboxignore")).unwrap();
+    let tracked = scan_live_manifest(&root, ShareId::random(), &endpoint, 0, &mut hashes).unwrap();
+    fs::write(root.join(".syncboxignore"), "*.tmp\n").unwrap();
+    fs::remove_file(root.join("tracked.tmp")).unwrap();
+    let removed = ["tracked.tmp".to_owned()].into();
+    for output in [
+        scan_live_manifest_using(&root, &tracked, &endpoint, 0, &mut hashes, |_, f, _| {
+            hash_file(f, &mut [0; 64])
+        })
+        .unwrap(),
+        scan_dirty_paths_using(
+            &root,
+            &tracked,
+            &endpoint,
+            0,
+            &removed,
+            &mut hashes,
+            |_, f, _| hash_file(f, &mut [0; 64]),
+        )
+        .unwrap(),
+    ] {
+        assert!(!output.manifest.entries.contains_key("tracked.tmp"));
+    }
+}
 
 #[cfg(unix)]
 #[test]
@@ -48,14 +184,15 @@ fn dirty_scan_applies_file_and_subtree_changes_without_visiting_unrelated_paths(
     .into();
     let after = scan_dirty_paths_using(
         &root,
-        before,
+        &before,
         &endpoint,
         current_time_ms(),
         &dirty,
         &mut hashes,
         |_, input, _| super::super::scan::hash_file(input, &mut [0; 64]),
     )
-    .unwrap();
+    .unwrap()
+    .manifest;
     let digest = super::super::scan::hash_file(&b"new contents"[..], &mut [0; 64]).unwrap();
     for name in ["modify", "create", "subdir/nested"] {
         assert_eq!(after.entries[name].sha256, digest);
@@ -89,14 +226,15 @@ fn dirty_child_does_not_follow_an_ancestor_replaced_by_a_symlink() {
     std::os::unix::fs::symlink("../outside", root.join("dir")).unwrap();
     let actual = scan_dirty_paths_using(
         &root,
-        baseline,
+        &baseline,
         &endpoint,
         current_time_ms(),
         &["dir/file".to_owned()].into(),
         &mut hashes,
         |_, _, _| panic!("must not open the symlink's child"),
     )
-    .unwrap();
+    .unwrap()
+    .manifest;
     assert!(!actual.directories.contains_key("dir"));
     assert!(!actual.entries.contains_key("dir/file"));
     assert_eq!(actual.symlinks["dir"].target, "../outside");

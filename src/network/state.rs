@@ -191,7 +191,22 @@ pub fn update_runtime(
     persist_runtime(share, StatusUpdate::State, None, update)
 }
 
-pub(super) fn record_scan(share: &ActiveShare, changes: usize) -> Result<()> {
+fn truncate_error(mut message: String) -> String {
+    message.truncate(message.floor_char_boundary(4096));
+    message
+}
+
+pub(super) fn record_scan_error(share: &ActiveShare, message: &str) -> Result<()> {
+    persist_runtime(share, StatusUpdate::State, None, |status, _| {
+        status.scan_error = Some(truncate_error(message.to_owned()));
+    })
+}
+
+pub(super) fn record_scan(
+    share: &ActiveShare,
+    changes: usize,
+    scan_warning: Option<String>,
+) -> Result<()> {
     let kind = if changes == 0 {
         StatusUpdate::QuietScan
     } else {
@@ -199,7 +214,7 @@ pub(super) fn record_scan(share: &ActiveShare, changes: usize) -> Result<()> {
     };
     persist_runtime(share, kind, None, |status, now| {
         status.last_scan_at_ms = Some(now);
-        status.scan_error = None;
+        status.scan_error = scan_warning.map(truncate_error);
         if changes > 0 {
             status.pending_updates = changes;
         }

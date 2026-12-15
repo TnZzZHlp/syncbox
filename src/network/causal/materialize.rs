@@ -22,7 +22,7 @@ use crate::{
     types::ShareId,
 };
 
-use super::{access::with_parent_access, content::copy_verified, read_causal_tree};
+use super::{access::with_parent_access, content::copy_verified};
 
 #[cfg(unix)]
 use super::content::try_reflink;
@@ -40,7 +40,28 @@ pub(super) fn snapshot(
     let changes = changed_paths(&pending.before, target)?;
     let root = share.local_root()?;
     cleanup_staging(share, &root, pending.id, &changes)?;
-    read_causal_tree(share, &root)
+    let result = super::read_causal_tree(share, &root, &pending.before)?;
+    check_protected(&pending.before, target, &result.protected)?;
+    Ok(result.manifest)
+}
+
+pub(super) fn check_protected(
+    before: &Manifest,
+    target: &Manifest,
+    protected: &BTreeSet<String>,
+) -> Result<()> {
+    if !protected.is_empty() {
+        for (path, _, _) in changed_paths(before, target)? {
+            ensure!(
+                !protected.contains(path)
+                    && !path
+                        .match_indices('/')
+                        .any(|(i, _)| protected.contains(&path[..i])),
+                "cannot install over skipped local path {path}"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn flush_before_rebase(
